@@ -2,16 +2,38 @@
 //! The names TX and RX on the board file are from the modem's perspective.
 
 use esp_part::prelude::*;
+mod modem;
 mod power;
+mod ppp;
+use modem::Modem;
 use power::Power;
 
 #[derive(Default)]
 struct Wing {
     pins: PartConfig,
     power: Power,
+    modem: Modem,
+    dtr: bool,
     last_status: Option<bool>,
-    line: Vec<u8>,
-    reply: Vec<u8>,
+    last_ri: Option<bool>,
+    ri_until: u64,
+    power_down: Option<u64>,
+    next_byte: u64,
+    last_poll: u64,
+}
+
+impl Wing {
+    fn reset_modem(&mut self) {
+        // Optional fault jumpers have no electrical claims on the host.
+        let p = &self.pins.pins;
+        self.modem = Modem::default();
+        self.modem.no_sim = p.contains_key("NO_SIM");
+        self.modem.hang_shutdown = p.contains_key("HANG_SHUTDOWN");
+        self.modem.deny = p.contains_key("DENIED");
+        self.modem.no_dial = p.contains_key("NO_CARRIER");
+        self.ri_until = 0;
+        self.power_down = None;
+    }
 }
 
 impl Device for Wing {
@@ -21,6 +43,7 @@ impl Device for Wing {
     fn configure(&mut self, config: &PartConfig) {
         self.pins = config.clone();
         self.power.bypass = !config.pins.contains_key("CLK");
+        self.reset_modem();
     }
 
     fn claims(&self) -> Vec<Claim> {
@@ -28,7 +51,7 @@ impl Device for Wing {
         let clk = p.get("CLK").map_or(0, |pin| 1u64 << pin);
         vec![
             serial(Some(p["TX"]), Some(p["RX"])),
-            watches((1 << p["PWRKEY"]) | clk | (1 << p["EN_3V3"])),
+            watches((1 << p["PWRKEY"]) | clk | (1 << p["EN_3V3"]) | (1 << p["DTR"])),
             drives((1 << p["STATUS"]) | (1 << p["RI"]) | (1 << p["CTS"])),
         ]
     }
@@ -40,43 +63,60 @@ impl Device for Wing {
                 .get(pin)
                 .is_some_and(|p| levels & (1 << p) != 0)
         };
+        self.dtr = high("DTR");
+        let was_running = self.power.running;
         self.power.sample(
             high("PWRKEY"),
             high("CLK"),
             high("EN_3V3"),
             now_ns / 1_000_000,
         );
+        if was_running && !self.power.running {
+            self.reset_modem();
+        }
     }
 
     fn on_uart(&mut self, data: &[u8]) {
-        if !self.power.visible() {
-            return;
-        }
-        for &byte in data {
-            match byte {
-                b'\r' => {
-                    let response: &[u8] = match &self.line[..] {
-                        b"AT" | b"ATE0" => b"\r\nOK\r\n",
-                        b"AT+CGMM" => b"\r\nSIM7080G\r\n\r\nOK\r\n",
-                        _ => b"\r\nERROR\r\n",
-                    };
-                    self.reply.extend_from_slice(response);
-                    self.line.clear();
-                }
-                b'\n' => (),
-                _ => self.line.push(byte),
-            }
+        if self.power.visible() && !(self.modem.sleeping && self.dtr) {
+            self.modem.receive(data);
         }
     }
 
     fn poll(&mut self, now_ns: u64) -> Option<EmulatorMessage> {
+        if now_ns < self.last_poll {
+            self.next_byte = 0;
+            self.ri_until = self.ri_until.saturating_sub(self.last_poll);
+            self.power_down = self.power_down.map(|t| t.saturating_sub(self.last_poll));
+            self.last_status = None;
+            self.last_ri = None;
+        }
+        self.last_poll = now_ns;
+        if self.modem.shutdown && self.modem.tx.is_empty() {
+            let at = self.power_down.get_or_insert(now_ns + 120_000_000);
+            if now_ns >= *at {
+                self.power.running = false;
+                self.reset_modem();
+            }
+        }
+        if std::mem::take(&mut self.modem.ring) {
+            self.ri_until = now_ns + 120_000_000;
+        }
         let visible = self.power.visible();
         if self.last_status != Some(visible) {
             self.last_status = Some(visible);
             return Some(drive(self.pins.pins["STATUS"], visible, now_ns));
         }
-        if !self.reply.is_empty() {
-            return Some(transmit(&std::mem::take(&mut self.reply), now_ns));
+        let ri = !visible || now_ns >= self.ri_until;
+        if self.last_ri != Some(ri) {
+            self.last_ri = Some(ri);
+            return Some(drive(self.pins.pins["RI"], ri, now_ns));
+        }
+        if visible && !self.modem.tx.is_empty() && self.next_byte <= now_ns {
+            // Pace short, fragmented UART responses at 115200 8N1.
+            let count = self.modem.tx.len().min(32);
+            self.next_byte = now_ns + count as u64 * 86_806;
+            let bytes: Vec<_> = self.modem.tx.drain(..count).collect();
+            return Some(transmit(&bytes, now_ns));
         }
         None
     }

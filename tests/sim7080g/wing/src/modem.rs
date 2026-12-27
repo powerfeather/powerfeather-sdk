@@ -1,0 +1,193 @@
+//! Deterministic examples from the SIM7070/7080/7090 AT manual V1.05.
+//! Only the fixture's carrier, SIM, SMS and GNSS data exist.
+use crate::ppp::Ppp;
+use std::collections::VecDeque;
+
+const OK: &str = "\r\nOK\r\n";
+const ERROR: &str = "\r\nERROR\r\n";
+const DELIVER: &str = "0004039121F30008622110000000000465E5672C";
+
+#[derive(Default)]
+pub struct Modem {
+    pub tx: VecDeque<u8>,
+    pub shutdown: bool,
+    pub sleeping: bool,
+    pub ring: bool,
+    pub no_sim: bool,
+    pub hang_shutdown: bool,
+    pub deny: bool,
+    pub no_dial: bool,
+    echo_off: bool,
+    registered: bool,
+    apn: bool,
+    gnss: bool,
+    fix: bool,
+    pdu: bool,
+    submit: bool,
+    deleted: bool,
+    notify: bool,
+    ri: bool,
+    line: Vec<u8>,
+    ppp: Option<Ppp>,
+}
+
+impl Modem {
+    pub fn receive(&mut self, bytes: &[u8]) {
+        if let Some(ppp) = self.ppp.as_mut() {
+            self.tx.extend(ppp.receive(bytes));
+            if ppp.terminated {
+                self.ppp = None;
+                self.tx.extend(b"\r\nNO CARRIER\r\n");
+            }
+            return;
+        }
+        for &c in bytes {
+            if self.submit && c == 0x1b {
+                self.submit = false;
+                self.line.clear();
+                self.tx.extend(OK.as_bytes());
+            } else if (self.submit && c == 0x1a) || (!self.submit && c == b'\r') {
+                let input = std::mem::take(&mut self.line);
+                let line = std::str::from_utf8(&input).unwrap_or("");
+                if !self.echo_off {
+                    self.tx.extend(&input);
+                    self.tx.push_back(b'\r');
+                }
+                let reply = self.answer(line);
+                self.tx.extend(reply.as_bytes());
+            } else if c != b'\n' && self.line.len() < 400 {
+                self.line.push(c);
+            }
+        }
+    }
+
+    fn answer(&mut self, line: &str) -> &'static str {
+        if std::mem::take(&mut self.submit) {
+            return match line {
+                "0001000281240000029B32" => "\r\n+CMGS: 7\r\n\r\nOK\r\n", // € to 42
+                _ => "\r\n+CMS ERROR: 304\r\n",
+            };
+        }
+
+        match line {
+            "AT" => OK,
+            "ATE0" => {
+                self.echo_off = true;
+                OK
+            }
+            "AT+CGMM" => "\r\nSIMCOM_SIM7080\r\n\r\nOK\r\n",
+            "AT+CGMR" => "\r\nRevision:1951B02SIM7080\r\n\r\nOK\r\n",
+            "AT+CPIN?" if self.no_sim => "\r\n+CME ERROR: 10\r\n",
+            "AT+CPIN?" => "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+            "AT+CSQ" => "\r\n+CSQ: 21,99\r\n\r\nOK\r\n",
+            "AT+CEREG?" if self.deny => "\r\n+CEREG: 0,3\r\n\r\nOK\r\n",
+            "AT+CEREG?" if !self.registered => {
+                self.registered = true;
+                "\r\n+CEREG: 0,2\r\n\r\nOK\r\n"
+            }
+            "AT+CEREG?" => "\r\n+CEREG: 0,1\r\n\r\nOK\r\n",
+            "AT+CGDCONT=1,\"IP\",\"test.apn\"" if self.registered => {
+                self.apn = true;
+                OK
+            }
+            "ATD*99#" if self.apn && self.no_dial => "\r\nNO CARRIER\r\n",
+            "ATD*99#" if self.apn => {
+                self.ppp = Some(Ppp::default());
+                "\r\nCONNECT\r\n"
+            }
+            "AT+CGNSPWR=1" => {
+                self.gnss = true;
+                OK
+            }
+            "AT+CGNSPWR=0" => {
+                self.gnss = false;
+                self.fix = false;
+                OK
+            }
+            "AT+SGPIO=0,4,1,1" | "AT+SGPIO=0,4,1,0" => OK,
+            "AT+CGNSINF" if self.gnss && !self.fix => {
+                self.fix = true;
+                "\r\n+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,\r\n\r\nOK\r\n"
+            }
+            "AT+CGNSINF" if self.gnss => {
+                if self.notify {
+                    self.tx.extend(b"\r\n+CMTI: \"SM\",3\r\n");
+                    self.ring = self.ri;
+                }
+                "\r\n+CGNSINF: 1,1,20261201000000.000,35.681236,139.767125,9.500,1.20,0.00,1,,0.9,1.2,1.0,,12,8,,,41,,\r\n\r\nOK\r\n"
+            }
+            "AT+CFGRI=1" | "AT+CFGRI=0" => {
+                self.ri = line.ends_with('1');
+                OK
+            }
+            "AT+CNMI=2,1,0,0,0" | "AT+CNMI=0,0,0,0,0" => {
+                self.notify = line.starts_with("AT+CNMI=2");
+                OK
+            }
+            "AT+CMGF=0" => {
+                self.pdu = true;
+                OK
+            }
+            "AT+CMGS=10" if self.pdu && !self.no_sim => {
+                self.submit = true;
+                "\r\n> "
+            }
+            "AT+CMGL=0,1" if self.pdu && self.deleted => OK,
+            "AT+CMGL=0,1" | "AT+CMGR=3,1" if self.pdu && !self.deleted => {
+                let header = if line.starts_with("AT+CMGL") {
+                    "\r\n+CMGL: 3,0,,19\r\n"
+                } else {
+                    "\r\n+CMGR: 0,,19\r\n"
+                };
+                self.tx.extend(header.as_bytes());
+                self.tx.extend(DELIVER.as_bytes());
+                "\r\n\r\nOK\r\n"
+            }
+            "AT+CMGD=3" if !self.deleted => {
+                self.deleted = true;
+                OK
+            }
+            "AT+CSCLK=1" | "AT+CSCLK=0" => {
+                self.sleeping = line.ends_with('1');
+                OK
+            }
+            "AT+CPSMS=1,,,\"01000111\",\"00100100\"" | "AT+CPSMS=0" => OK,
+            "AT+CEDRXS=1,4,\"0010\"" | "AT+CEDRXS=0,4" => OK,
+            "AT+CPOWD=1" if self.hang_shutdown => OK, // No shutdown indication.
+            "AT+CPOWD=1" => {
+                self.shutdown = true;
+                "\r\nNORMAL POWER DOWN\r\n"
+            }
+            _ => ERROR,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unexpected_commands_and_does_not_dial_early() {
+        let mut m = Modem::default();
+        m.receive(b"ATE0\rAT+TYPO\rATD*99#\r");
+        assert_eq!(
+            m.tx.into_iter().collect::<Vec<_>>(),
+            format!("ATE0\r{OK}{ERROR}{ERROR}").as_bytes()
+        );
+        assert!(m.ppp.is_none());
+    }
+
+    #[test]
+    fn sms_requires_a_prompt_and_can_be_cancelled() {
+        let mut m = Modem::default();
+        m.receive(b"ATE0\rAT+CMGF=0\rAT+CMGS=10\r");
+        assert!(m.submit);
+        m.tx.clear();
+        m.receive(b"partial\x1bAT\r");
+        assert_eq!(
+            m.tx.into_iter().collect::<Vec<_>>(),
+            format!("{OK}{OK}").as_bytes()
+        );
+    }
+}

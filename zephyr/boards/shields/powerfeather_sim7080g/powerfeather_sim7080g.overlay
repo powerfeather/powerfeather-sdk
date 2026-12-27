@@ -1,0 +1,32 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
+
+&pinctrl {
+    wing_uart_default: wing_uart_default {
+        group1 {
+            pinmux = <UART1_TX_GPIO44>;
+            output-high;
+        };
+        group2 {
+            pinmux = <UART1_RX_GPIO42>;
+            bias-pull-up;
+        };
+    };
+};
+
+&uart1 {
+    status = "okay";
+    current-speed = <115200>;
+    pinctrl-0 = <&wing_uart_default>;
+    pinctrl-names = "default";
+
+    modem {
+        compatible = "powerfeather,sim7080g-wing";
+        zephyr,pm-device-runtime-auto;
+        key-gpios = <&gpio0 18 GPIO_ACTIVE_HIGH>;
+        clock-gpios = <&gpio1 13 GPIO_ACTIVE_HIGH>;
+        dtr-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+        status-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+        ring-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+    };
+};

@@ -104,6 +104,16 @@ namespace SIM7080GPort
             return Result::InvalidArg;
         }
         const auto &io = pins[static_cast<size_t>(pin)];
+#if defined(CONFIG_SOC_SERIES_ESP32S3)
+        if (pin == Pin::Clock)
+        {
+            // D11 is GPIO45. Zephyr 4.5.1's pin configuration path uses the
+            // GPIO peripheral base and the absolute pad number. Its port
+            // write path uses the second bank's separate devicetree address.
+            const auto level = high ? GPIO_OUTPUT_HIGH : GPIO_OUTPUT_LOW;
+            return gpio_pin_configure_dt(&io, level) ? Result::Failure : Result::Ok;
+        }
+#endif
         if (!gpio_is_ready_dt(&io) || gpio_pin_set_raw(io.port, io.pin, high))
         {
             return Result::Failure;

@@ -1,0 +1,4 @@
+/* The test console needs TX only. Free GPIO44 for UART1 TX. */
+&uart0_default {
+    /delete-node/ group2;
+};

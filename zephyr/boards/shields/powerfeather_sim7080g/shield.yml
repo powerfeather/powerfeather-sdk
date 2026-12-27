@@ -1,0 +1,6 @@
+shield:
+  name: powerfeather_sim7080g
+  full_name: PowerFeather SIM7080G Wing
+  vendor: powerfeather
+  supported_features:
+    - modem

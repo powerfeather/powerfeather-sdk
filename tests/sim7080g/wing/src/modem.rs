@@ -1,6 +1,6 @@
 //! Deterministic examples from the SIM7070/7080/7090 AT manual V1.05.
 //! Only the fixture's carrier, SIM, SMS and GNSS data exist.
-use crate::ppp::Ppp;
+use crate::{cmux::Cmux, ppp::Ppp};
 use std::collections::VecDeque;
 
 const OK: &str = "\r\nOK\r\n";
@@ -29,10 +29,18 @@ pub struct Modem {
     ri: bool,
     line: Vec<u8>,
     ppp: Option<Ppp>,
+    cmux: Option<Cmux>,
 }
 
 impl Modem {
     pub fn receive(&mut self, bytes: &[u8]) {
+        if let Some(mut cmux) = self.cmux.take() {
+            cmux.receive(bytes, self);
+            if !cmux.closed() {
+                self.cmux = Some(cmux);
+            }
+            return;
+        }
         if let Some(ppp) = self.ppp.as_mut() {
             self.tx.extend(ppp.receive(bytes));
             if ppp.terminated {
@@ -41,6 +49,10 @@ impl Modem {
             }
             return;
         }
+        self.at(bytes);
+    }
+
+    pub(crate) fn at(&mut self, bytes: &[u8]) {
         for &c in bytes {
             if self.submit && c == 0x1b {
                 self.submit = false;
@@ -76,6 +88,11 @@ impl Modem {
                 OK
             }
             "AT+CGMM" => "\r\nSIMCOM_SIM7080\r\n\r\nOK\r\n",
+            "AT+CGSN" => "\r\n359123456789012\r\n\r\nOK\r\n",
+            "AT+CMUX=0,0,5,127" => {
+                self.cmux = Some(Cmux::default());
+                OK
+            }
             "AT+CGMR" => "\r\nRevision:1951B02SIM7080\r\n\r\nOK\r\n",
             "AT+CPIN?" if self.no_sim => "\r\n+CME ERROR: 10\r\n",
             "AT+CPIN?" => "\r\n+CPIN: READY\r\n\r\nOK\r\n",

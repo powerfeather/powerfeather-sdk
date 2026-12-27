@@ -42,7 +42,7 @@ def board_for(case, part):
     return board, selection
 
 
-def check_trace(case, trace):
+def check_trace(case, trace, zephyr):
     key = False
     clock_data, widths = [], []
     key_rise = status_fall = None
@@ -84,8 +84,9 @@ def check_trace(case, trace):
     require(1000 <= widths[-1] < 1200, f"unsafe PWRKEY width {widths[-1]} ms")
     if case != "bypass":
         require(widths[0] < 1000, "boost selection held PWRKEY too long")
-    dials = {"normal": 2, "no_carrier": 1, "retained_ppp": 1}.get(case, 0)
-    require(tx.count(b"ATD*99#\r") == dials, "unexpected number of dial attempts")
+    dials = {"normal": 1 if zephyr else 2, "no_carrier": 1, "retained_ppp": 1}.get(case, 0)
+    dial = b"ATD*99***1#\r" if zephyr else b"ATD*99#\r"
+    require(tx.count(dial) == dials, f"unexpected number of dial attempts ({tx.count(dial)})")
     if case in {"no_sim", "denied"}:
         require(b"AT+CGDCONT=" not in tx, "configured a PDP context without admission")
     if case in {"normal", "bypass", "hang_shutdown"}:
@@ -93,8 +94,11 @@ def check_trace(case, trace):
     else:
         require(b"AT+CPOWD" not in tx, "unexpected modem shutdown")
     if case == "normal":
-        require(rx.count(b"NO CARRIER") == 2, "missing PPP hangup")
-        require(b"AT+CMGS=10\r" in tx and b"AT+CGNSINF\r" in tx, "missing SMS or GNSS")
+        if zephyr:
+            require(b"AT+CMUX=0,0,5,127\r" in tx, "missing CMUX setup")
+        else:
+            require(rx.count(b"NO CARRIER") == 2, "missing PPP hangup")
+        require(b"AT+CMGS=10" in tx and b"AT+CGNSINF" in tx, "missing SMS or GNSS")
         require(b"AT+SGPIO=" not in tx, "enabled antenna bias without permission")
 
 
@@ -119,7 +123,11 @@ def run(args, case):
             f"guest failed or timed out\n{output[-900:]}")
     require(f"Wing scenario {selection}" in lines, "guest read the wrong jumpers")
     require(f"PASS {CASES[case]}" in lines, "guest missed the expected result")
-    if case == "normal":
+    zephyr = args.framework == "zephyr"
+    if case == "normal" and zephyr:
+        for marker in ["CMUX", "GNSS", "SMS", "PPP", "DNS and UDP", "sleep and wake"]:
+            require(f"PASS {marker}" in lines, f"missing {marker} check")
+    elif case == "normal":
         for marker in ["cold start", "retained start", "GNSS and RI", "SMS", "power settings",
                        "PPP", "DNS and UDP", "disconnect", "reconnect"]:
             require(f"PASS {marker}" in lines, f"missing {marker} check")
@@ -127,12 +135,12 @@ def run(args, case):
             require("PASS HTTPS" in lines, "HTTPS request did not complete")
     if case == "retained_ppp":
         require("PASS data before reset" in lines, "reset without a data session")
-    check_trace(case, trace.read_text())
+    check_trace(case, trace.read_text(), zephyr)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("framework", choices=["idf", "arduino"])
+    parser.add_argument("framework", choices=["idf", "arduino", "zephyr"])
     parser.add_argument("image", type=Path)
     parser.add_argument("part", type=Path)
     parser.add_argument("output", type=Path)

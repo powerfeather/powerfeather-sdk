@@ -2,6 +2,7 @@
 //! The names TX and RX on the board file are from the modem's perspective.
 
 use esp_part::prelude::*;
+mod cmux;
 mod modem;
 mod power;
 mod ppp;

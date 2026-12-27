@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20.0)
+list(APPEND EXTRA_ZEPHYR_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+set(SHIELD powerfeather_sim7080g)
+find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(sim7080g_esp32s3)
+target_sources(app PRIVATE main.cpp)

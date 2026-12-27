@@ -133,8 +133,9 @@ test secure boot or validate a digest.
 | `miswired` | UART data goes to the wrong host pin. No second key pulse |
 | `searching` | Registration polling reaches its deadline. Command access remains available |
 | `late_connect` | CONNECT arrives 4.5 seconds after a dial with a shorter deadline. The abandoned session rejects further commands |
-| `dual` | Two commands on separate UARTs, two simultaneous PPP links, normal primary shutdown and continuing auxiliary traffic |
+| `dual` | Independent UARTs, two simultaneous PPP links, normal primary shutdown and continuing auxiliary traffic |
 | `dual_hung` | Second Wing stalls on shutdown. A separate task checks the busy lock and sends on the first Wing during the stall. The first link also works after the timeout |
+| `dual_transfer` | Two tasks connect in parallel. A new owner attaches to the still-powered auxiliary Wing and redials while the primary stays online |
 
 The primary Wing uses host TX GPIO44 and RX GPIO42. [board.json](board.json) names
 the UART lines from the modem's perspective. The firmware reads the expected
@@ -157,13 +158,16 @@ USB Serial/JTAG. These pins describe an emulator fixture only.
 | Primary | 1, 44, 42 | 18, 45, 3, 2, 8 | `test.apn` | `192.0.2.2` and `192.0.2.1` |
 | Auxiliary | 0, 12, 13 | 5, 6, 7, 11, 14 | `aux.apn` | `198.51.100.2` and `198.51.100.1` |
 
-Both tests check that a second owner fails and that one UART can carry
+All three tests check that a second owner fails and that one UART can carry
 commands while the other's DTR is high. The guest binds UDP sockets to
 the two different interface indices. The runner checks each part's dial
 count, power signals and actual PPP traffic, including packets split
 across CMUX frames. It verifies the source and destination addresses,
 payload and timing relative to the other Wing's power-down request.
 The surviving interface must keep its original index without redialing.
+For a handoff, both SIM queries must precede the first dial. Only the
+auxiliary port may dial twice. Neither Wing may receive another power-key
+pulse when the new instance attaches.
 
 To run only those cases against the ESP-IDF image, use the same build
 and part paths as above.
@@ -171,7 +175,7 @@ and part paths as above.
 ```sh
 python3 tests/sim7080g/run.py idf \
   "$work/idf/merged.bin" "$part" "$work/idf_runs" \
-  --case dual --case dual_hung
+  --case dual --case dual_hung --case dual_transfer
 ```
 
 ### Network and coverage limits

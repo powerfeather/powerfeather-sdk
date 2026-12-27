@@ -49,9 +49,6 @@ static bool testUdp()
     return ok;
 }
 
-enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
-                Miswired, Searching, LateConnect, Dual, DualHung };
-
 static void exerciseWing()
 {
     // Active-low jumpers select assertions independently of the modem.
@@ -64,7 +61,7 @@ static void exerciseWing()
         EXPECT(gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY) == ESP_OK);
         if (!gpio_get_level(pin)) scenario |= 1 << i;
     }
-    if (scenario == Dual || scenario == DualHung)
+    if (scenario == Dual || scenario == DualHung || scenario == DualTransfer)
     {
         // esp-emu 1.6 routes serial parts to UART0 and UART1. Free UART0
         // for the auxiliary Wing and keep console output off its command line.
@@ -99,9 +96,9 @@ static void exerciseWing()
         CHECK(modem.getIdentity(identity));
         EXPECT(!strcmp(identity.model, "SIMCOM_SIM7080"));
         esp_rom_printf("PASS cold start\n");
-        if (scenario == Dual || scenario == DualHung)
+        if (scenario == Dual || scenario == DualHung || scenario == DualTransfer)
         {
-            EXPECT(twoWings(modem, scenario == DualHung));
+            EXPECT(twoWings(modem, scenario));
             esp_rom_printf("PASS two Wings\n");
             return;
         }

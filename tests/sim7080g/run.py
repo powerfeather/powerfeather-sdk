@@ -21,8 +21,9 @@ CASES = {
     "late_connect": "late CONNECT isolated",
     "dual": "two Wings",
     "dual_hung": "two Wings",
+    "dual_transfer": "two Wings",
 }
-DUAL = {"dual", "dual_hung"}
+DUAL = {"dual", "dual_hung", "dual_transfer"}
 
 
 def require(condition, message):
@@ -71,8 +72,7 @@ def echo_packets(tx, times, zephyr):
             if tx[pos + 1:pos + 3] == b"\x0b\xef":  # DLCI 2, UIH
                 stream.extend(tx[pos + 4:end - 1])
                 stamps.extend(times[pos + 4:end - 1])
-            if tx[pos + 1:pos + 3] == b"\x03\xef" and tx[pos + 4:end - 1] == b"\xc3\x01":
-                break  # CMUX close-down, raw AT follows.
+            # A new owner can open another CMUX session after raw AT.
             pos = tx.find(b"\xf9", end + 1)
         tx, times = stream, stamps
 
@@ -105,7 +105,7 @@ def check_trace(case, trace, framework, part="wing"):
     key = False
     clock_data, widths = [], []
     key_rise = status_rise = status_fall = None
-    dial_ms = connect_ms = None
+    sim_ms = dial_ms = connect_ms = None
     aux_asleep = primary_probed = False
     dial = b"ATD*99***1#\r" if zephyr else b"ATD*99#\r"
     times, packet_ms, shutdown_ms = [], [], None
@@ -126,7 +126,9 @@ def check_trace(case, trace, framework, part="wing"):
                     primary_probed = True
                 if shutdown_ms is None and b"AT+CPOWD=1\r" in tx:
                     shutdown_ms = ms
-            if case == "late_connect" and dial_ms is None and dial in tx:
+            if case == "dual_transfer" and sim_ms is None and b"AT+CPIN?" in tx:
+                sim_ms = ms
+            if case in {"dual_transfer", "late_connect"} and dial_ms is None and dial in tx:
                 dial_ms = ms
         if "UartRx" in msg:
             rx.extend(msg["UartRx"]["data"])
@@ -167,6 +169,7 @@ def check_trace(case, trace, framework, part="wing"):
     if case != "bypass":
         require(widths[0] < 1000, "boost selection held PWRKEY too long")
     dials = {"normal": 1 if zephyr else 2, "no_carrier": 1, "dual": 1, "dual_hung": 1,
+             "dual_transfer": 2 if second else 1,
              "retained_ppp": 1, "late_connect": 1}.get(case, 0)
     require(tx.count(dial) == dials, f"unexpected number of dial attempts ({tx.count(dial)})")
     if case == "late_connect":
@@ -187,8 +190,7 @@ def check_trace(case, trace, framework, part="wing"):
         for ms, addresses, payload in echo_packets(tx, times, zephyr):
             require(addresses == endpoints and payload == label, f"misrouted UDP on {part}")
             packet_ms.append(ms)
-        survivor = second == (case == "dual")
-        expected_packets = (2 if case == "dual" else 3) if survivor else 1
+        expected_packets = {"dual": (1, 2), "dual_hung": (3, 1), "dual_transfer": (3, 2)}[case][second]
         require(apn in tx and other_apn not in tx, f"incorrect APN on {part}")
         require(len(packet_ms) == expected_packets, f"unexpected UDP count on {part}: {packet_ms}")
         require((b"NORMAL POWER DOWN" in rx) == confirmed, f"shutdown mismatch on {part}")
@@ -212,7 +214,7 @@ def check_trace(case, trace, framework, part="wing"):
         require(tx.count(b"AT+CEDRXRDP") == 2, "missing eDRX network decisions")
         require(b"AT+SGPIO=0,4,1,1" not in tx, "enabled antenna bias without permission")
         require(tx.count(b"AT+SGPIO=0,4,1,0") == 2, "missing passive antenna bias cleanup")
-    return packet_ms, shutdown_ms
+    return packet_ms, shutdown_ms, sim_ms, dial_ms
 
 
 def run(args, case):
@@ -252,13 +254,19 @@ def run(args, case):
     if case == "retained_ppp":
         require("PASS data before reset" in lines, "reset without a data session")
     wire = trace.read_text()
-    primary, primary_stop = check_trace(case, wire, args.framework)
+    primary, primary_stop, sim, dial = check_trace(case, wire, args.framework)
     if case in DUAL:
         for marker in ["independent UARTs", "simultaneous PPP", "surviving PPP"]:
             require(f"PASS {marker}" in output, f"missing {marker} check")
-        auxiliary, auxiliary_stop = check_trace(case, wire, args.framework, "aux")
+        auxiliary, auxiliary_stop, aux_sim, aux_dial = check_trace(case, wire, args.framework, "aux")
         if case == "dual":
             require(auxiliary[0] < primary_stop < auxiliary[1], "missing auxiliary traffic after shutdown")
+        elif case == "dual_transfer":
+            require("PASS owner transfer" in lines, "missing transfer check")
+            require(sim is not None and aux_sim is not None and max(sim, aux_sim) < min(dial, aux_dial),
+                    "connections did not overlap during registration")
+            require(auxiliary[0] < primary[1] < auxiliary[1] < auxiliary_stop < primary[2],
+                    "missing traffic during or after owner transfer")
         else:
             require("PASS concurrent access" in lines, "missing parallel task check")
             require(primary[0] < auxiliary_stop < primary[1] < primary[2],

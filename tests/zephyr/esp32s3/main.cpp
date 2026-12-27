@@ -36,9 +36,6 @@ static bool testUdp()
     return ok;
 }
 
-enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
-                Miswired, Searching, LateConnect, Dual, DualHung };
-
 static int testWing()
 {
     const device *gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
@@ -74,9 +71,9 @@ static int testWing()
     CHECK(modem.getIdentity(identity));
     if (strcmp(identity.model, "SIMCOM_SIM7080")) return 1;
     printk("PASS CMUX\n");
-    if (scenario == Dual || scenario == DualHung)
+    if (scenario == Dual || scenario == DualHung || scenario == DualTransfer)
     {
-        if (!twoWings(modem, scenario == DualHung)) return 1;
+        if (!twoWings(modem, scenario)) return 1;
         printk("PASS two Wings\n");
         return 0;
     }

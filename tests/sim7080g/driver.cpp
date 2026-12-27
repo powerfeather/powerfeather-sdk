@@ -39,9 +39,16 @@
 #include <string.h>
 #include <deque>
 #include <string>
+#include <type_traits>
 
 using PowerFeather::Result;
 using PowerFeather::Wings::SIM7080G;
+using Supply = SIM7080G::Supply;
+using Mode = SIM7080G::Mode;
+using PowerDown = SIM7080G::PowerDown;
+static_assert(!std::is_default_constructible<SIM7080G>::value, "JP1 is mandatory");
+static_assert(!std::is_constructible<SIM7080G::Port, int, int, int, int, int, int, int>::value,
+              "Never silently assign a missing RI to GPIO0");
 using Pin = PowerFeather::Wings::SIM7080GPort::Pin;
 
 namespace
@@ -62,6 +69,9 @@ namespace
         bool status = true, dtr = false, key = false, latch = false;
         bool powerDown = true, rejectClock = false, connected = false;
         Result sync = Result::Ok;
+        Result disconnectResult = Result::Ok;
+        bool ready = true;
+        int ifIndex = 21;
         Result closeResult = Result::Ok;
         SIM7080G *reenter = nullptr;
 
@@ -87,18 +97,30 @@ namespace Wings
 {
 namespace SIM7080GPort
 {
-    Result prepare() { return Result::Ok; }
-    void release() { assert(!f.key); }
+    struct Context { bool owned; };
+    static Context port = {};
+    SIM7080G::Port defaultPort() { return {1, 44, 42, 18, 45, 3, 2, 8}; }
+    Result claim(const SIM7080G::Port &wiring, Context *&ctx)
+    {
+        assert(wiring.uart == 1);
+        if (port.owned) return Result::InvalidState;
+        port.owned = true;
+        ctx = &port;
+        return Result::Ok;
+    }
+    void unclaim(Context &ctx) { assert(ctx.owned); ctx.owned = false; }
+    Result prepare(Context &) { return Result::Ok; }
+    void release(Context &) { assert(!f.key); }
     uint32_t nowMs() { return f.time; }
     void delayMs(uint32_t ms) { f.time += ms; }
-    Result read(Pin pin, bool &value)
+    Result read(Context &, Pin pin, bool &value)
     {
         assert(pin == Pin::Status || pin == Pin::Ring);
         value = pin == Pin::Status && f.status;
         return Result::Ok;
     }
 
-    Result write(Pin pin, bool high)
+    Result write(Context &, Pin pin, bool high)
     {
         if (pin == Pin::Dtr) f.dtr = high;
         else if (pin == Pin::Key)
@@ -132,22 +154,23 @@ namespace SIM7080GPort
         return Result::Ok;
     }
 
-    Result open(uint32_t timeout)
+    Result open(Context &, uint32_t timeout)
     {
         assert(f.status && !f.dtr && timeout);
+        f.ready = f.sync == Result::Ok;
         return f.sync;
     }
 
-    Result close() { ++f.closes; return f.closeResult; }
+    Result close(Context &) { ++f.closes; return f.closeResult; }
 
-    Result command(const char *request, char *out, size_t size, uint32_t timeout, const char *body,
+    Result command(Context &, const char *request, char *out, size_t size, uint32_t timeout, const char *body,
                    SmsList *list)
     {
         assert(!f.dtr && !f.connected && timeout && !f.replies.empty());
         if (f.reenter)
         {
-            bool up;
-            assert(f.reenter->isConnected(up) == Result::LockFailed);
+            SIM7080G::Status state;
+            assert(f.reenter->getStatus(state) == Result::LockFailed);
         }
         Reply reply = f.replies.front();
         f.replies.pop_front();
@@ -165,10 +188,19 @@ namespace SIM7080GPort
             if (strlen(reply.text) >= size) return Result::Failure;
             strcpy(out, reply.text);
         }
+        if (reply.result == Result::Timeout) f.ready = false;
         return reply.result;
     }
 
-    Result connect(const char *apn, uint32_t timeout)
+    Result powerDown(Context &ctx, bool &sent)
+    {
+        sent = true;
+        return command(ctx, "AT+CPOWD=1", nullptr, 0, 30000);
+    }
+
+    bool ready(Context &) { return f.ready; }
+    int interfaceIndex(Context &) { return f.ifIndex; }
+    Result connect(Context &, const char *apn, uint32_t timeout)
     {
         assert(!strcmp(apn, "my.apn") && timeout);
         ++f.dials;
@@ -176,104 +208,136 @@ namespace SIM7080GPort
         return Result::Ok;
     }
 
-    Result disconnect(uint32_t)
+    Result disconnect(Context &, uint32_t)
     {
         f.connected = false;
-        return Result::Ok;
+        return f.disconnectResult;
     }
 
-    bool connected() { return f.connected; }
+    bool connected(Context &) { return f.connected; }
 }
 }
 }
 
 static void power()
 {
-    SIM7080G modem, other;
-    using Start = SIM7080G::Startup;
-    using Supply = SIM7080G::Supply;
+    SIM7080G modem{Supply::Boost}, other{Supply::Boost};
+    SIM7080G::Status status;
+    SIM7080G::ShutdownReport report;
+    assert(modem.getStatus(status) == Result::Ok && status.mode == Mode::Detached);
     f.status = false;
-    assert(modem.init() == Result::Timeout);
+    assert(modem.attach() == Result::Timeout);
     assert(!f.keys && !f.clocks);
     f.rejectClock = true;
-    assert(modem.init(Start::ColdStart) == Result::Failure);
+    assert(modem.startFromKnownOff() == Result::Failure);
     assert(!f.key && f.keys == 1 && !f.clocks);
 
     reset();
     f.status = false;
     f.sync = Result::Timeout;
-    assert(modem.init(Start::ColdStart) == Result::Timeout);
+    assert(modem.startFromKnownOff() == Result::Timeout);
     assert(f.keys == 2 && f.clocks == 1 && f.latch && f.status);
     f.sync = Result::Ok;
     f.model("SIM7070G");
-    assert(modem.init() == Result::Failure);
+    assert(modem.attach() == Result::Failure);
     assert(f.closes == 1);
     f.model();
     f.reenter = &modem;
-    assert(modem.init(Start::ColdStart) == Result::Ok); // STATUS now high
-    assert(other.init() == Result::InvalidState);
+    assert(modem.startFromKnownOff() == Result::Ok); // STATUS now high
+    f.reenter = nullptr;
+    assert(other.attach() == Result::InvalidState);
     assert(other.shutdown() == Result::InvalidState);
     assert(f.keys == 2 && f.clocks == 1);
-    assert(modem.deinit() == Result::Ok);
+    assert(modem.detach() == Result::Ok);
     assert(f.latch && f.status);
 
     f.model();
-    assert(other.init() == Result::Ok);
+    assert(other.attach() == Result::Ok);
     f.status = false; // Translator temporarily disabled.
-    assert(other.shutdown() == Result::NotReady);
+    assert(other.shutdown(&report) == Result::NotReady);
+    assert(report.powerDown == PowerDown::NotAttempted && report.cleanup == Result::Ok);
+    assert(other.getStatus(status) == Result::Ok && status.mode == Mode::Detached);
     f.status = true;
+    f.model();
+    assert(other.attach() == Result::Ok);
     f.expect("AT+CPOWD=1", "", Result::Timeout);
-    assert(other.shutdown() == Result::Timeout);
+    assert(other.shutdown(&report) == Result::Timeout);
+    assert(report.powerDown == PowerDown::Unconfirmed && report.latch == Result::NotReady);
     assert(!f.status && f.latch && f.clocks == 1);
-    assert(other.deinit() == Result::Ok);
+    assert(other.detach() == Result::InvalidState);
 
     f.status = true;
     f.powerDown = false;
     f.model();
-    assert(other.init() == Result::Ok);
+    assert(other.attach() == Result::Ok);
     f.expect("AT+CPOWD=1");
-    assert(other.shutdown() == Result::Timeout);
+    assert(other.shutdown(&report) == Result::Timeout);
+    assert(report.powerDown == PowerDown::Unconfirmed);
     assert(f.status && f.latch && f.clocks == 1);
-    assert(other.deinit() == Result::Ok);
     f.powerDown = true;
     f.model();
-    assert(modem.init() == Result::Ok);
+    assert(modem.attach() == Result::Ok);
     f.expect("AT+CPOWD=1");
     uint32_t start = f.time;
-    assert(modem.shutdown() == Result::Ok);
+    assert(modem.shutdown(&report) == Result::Ok);
+    assert(report.powerDown == PowerDown::Confirmed && report.latch == Result::Ok);
     assert(!f.status && !f.latch && f.clocks == 2 && f.time - start >= 2000);
+    assert(modem.shutdown(&report) == Result::InvalidState);
+    assert(report.powerDown == PowerDown::NotAttempted && report.latch == Result::NotReady &&
+           report.cleanup == Result::NotReady);
 
     reset();
+    SIM7080G bypass{Supply::Bypass};
     f.status = false;
     f.model("SIM7080G");
-    assert(modem.init(Start::ColdStart, Supply::Bypass) == Result::Ok);
+    assert(bypass.startFromKnownOff() == Result::Ok);
+    f.expect("AT+CSCLK=1");
+    assert(bypass.allowUartSleep() == Result::Ok);
+    f.expect("AT");
     f.expect("AT+CPOWD=1");
-    assert(modem.shutdown() == Result::Ok);
+    assert(bypass.shutdown(&report) == Result::Ok);
+    assert(report.powerDown == PowerDown::Confirmed && report.latch == Result::NotReady);
     assert(f.keys == 1 && !f.clocks);
+    reset();
+
+    f.model();
+    assert(modem.attach() == Result::Ok);
+    f.rejectClock = true;
+    f.closeResult = Result::Timeout;
+    f.expect("AT+CPOWD=1");
+    assert(modem.shutdown(&report) == Result::Failure);
+    assert(report.powerDown == PowerDown::Confirmed && report.latch == Result::Failure &&
+           report.cleanup == Result::Timeout);
     reset();
 }
 
 static void network()
 {
-    SIM7080G modem;
+    SIM7080G modem{Supply::Boost};
     f.model();
-    assert(modem.init() == Result::Ok);
+    assert(modem.attach() == Result::Ok);
     f.closeResult = Result::Failure;
-    assert(modem.deinit() == Result::Failure);
+    assert(modem.detach() == Result::Failure);
     f.closeResult = Result::Ok;
     {
-        SIM7080G second;
+        SIM7080G second{Supply::Boost};
         f.model();
-        assert(second.init() == Result::Ok);
+        assert(second.attach() == Result::Ok);
     }
     assert(f.closes == 2 && !f.keys);
     f.model();
-    assert(modem.init() == Result::Ok);
+    assert(modem.attach() == Result::Ok);
     const char *bad[] = {nullptr, "", "quote\"", "bad\rAT", "bad apn", "bad..label",
                          ".start", "end-", "apn.-a", "12345678901234567890123456789012"};
     for (const char *apn : bad) assert(modem.connect(apn) == Result::InvalidArg);
     assert(modem.connect("my.apn", 0) == Result::InvalidArg);
     SIM7080G::SimState sim;
+    f.expect("AT+CPIN?", "+CME ERROR: 10");
+    assert(modem.getSimState(sim) == Result::Ok && sim == SIM7080G::SimState::Absent);
+    f.expect("AT+CPIN?", "", Result::Failure);
+    assert(modem.getSimState(sim) == Result::Failure);
+    f.expect("AT+CPIN?", "+CME ERROR: 10");
+    assert(modem.connect("my.apn") == Result::NotReady && !f.dials);
     for (const char *line : {"+CPIN: PH_SIM PIN", "+CPIN: PH_SIM PUK", "+CPIN: PH_NET PIN"})
     {
         f.expect("AT+CPIN?", line);
@@ -296,92 +360,141 @@ static void network()
     f.expect("AT+CPIN?", "+CPIN: READY");
     f.expect("AT+CEREG?", "+CEREG: 2\n+CEREG: 4,5,\"0123\",,\"abcd\",7");
     assert(modem.connect("my.apn") == Result::Ok);
-    bool up;
-    assert(modem.isConnected(up) == Result::Ok && up && f.dials == 1);
-    assert(modem.sleep() == Result::InvalidState && modem.shutdown() == Result::InvalidState);
+    SIM7080G::Status state;
+    int index = -1;
+    assert(modem.getInterfaceIndex(index) == Result::Ok && index == 21);
+    {
+        SIM7080G conflict{Supply::Bypass};
+        assert(conflict.startFromKnownOff() == Result::InvalidState);
+        assert(conflict.shutdown() == Result::InvalidState);
+    }
+    assert(!f.keys && !f.clocks && f.connected);
+    assert(modem.getStatus(state) == Result::Ok && state.mode == Mode::Data && state.hasIpv4 && f.dials == 1);
+    assert(modem.allowUartSleep() == Result::InvalidState);
     f.connected = false; // Carrier loss does not restore command mode.
-    assert(modem.isConnected(up) == Result::Ok && !up);
+    assert(modem.getStatus(state) == Result::Ok && !state.hasIpv4 && state.mode == Mode::Data);
+    assert(modem.getInterfaceIndex(index) == Result::Ok && index == 21);
+    f.ifIndex = 0;
+    assert(modem.getInterfaceIndex(index) == Result::NotReady && index == 21);
     assert(modem.connect("my.apn") == Result::InvalidState);
     assert(modem.disconnect() == Result::Ok);
     f.expect("AT+CPIN?", "+CPIN: READY");
     f.expect("AT+CEREG?", "+CEREG: 0,1");
     assert(modem.connect("my.apn") == Result::Ok && f.dials == 2);
-    assert(modem.deinit() == Result::Ok);
+    f.expect("AT+CPOWD=1");
+    SIM7080G::ShutdownReport report;
+    assert(modem.shutdown(&report) == Result::Ok);
+    assert(report.powerDown == PowerDown::Confirmed && report.cleanup == Result::Ok);
+    assert(modem.getInterfaceIndex(index) == Result::InvalidState);
+    reset();
+
+    f.model();
+    assert(modem.attach() == Result::Ok);
+    f.expect("AT+CPIN?", "+CPIN: READY");
+    f.expect("AT+CEREG?", "+CEREG: 0,1");
+    assert(modem.connect("my.apn") == Result::Ok);
+    f.disconnectResult = Result::Timeout;
+    assert(modem.shutdown(&report) == Result::Timeout);
+    assert(report.powerDown == PowerDown::NotAttempted && report.cleanup == Result::Timeout);
+    assert(!f.keys && !f.clocks && f.status);
+    reset();
+
+    f.model();
+    assert(modem.attach() == Result::Ok);
+    f.expect("AT+CPIN?", "", Result::Timeout);
+    assert(modem.getSimState(sim) == Result::Timeout);
+    assert(modem.getStatus(state) == Result::Ok && state.mode == Mode::RecoveryRequired);
+    assert(modem.getSimState(sim) == Result::InvalidState);
+    assert(modem.shutdown(&report) == Result::InvalidState);
+    assert(report.powerDown == PowerDown::NotAttempted && report.cleanup == Result::Ok);
+    assert(modem.getStatus(state) == Result::Ok && state.mode == Mode::Detached);
     reset();
 }
 
 static void lowPower()
 {
-    SIM7080G modem;
+    SIM7080G modem{Supply::Boost};
     f.model();
-    assert(modem.init() == Result::Ok);
+    assert(modem.attach() == Result::Ok);
     f.expect("AT+CPSMS=0", "", Result::Failure);
-    assert(modem.requestPsm("01000111", "00100100") == Result::Failure);
+    assert(modem.requestPsm({252000, 240}) == Result::Failure);
     f.expect("AT+CPSMS=0");
     f.expect("AT+CPSMS=1,,,\"01000111\",\"00100100\"");
-    assert(modem.requestPsm("01000111", "00100100") == Result::Ok);
-    SIM7080G::Psm psm;
+    assert(modem.requestPsm({252000, 240}) == Result::Ok);
+    SIM7080G::PsmStatus psm;
     f.expect("AT+CPSMRDP", "+CPSMRDP: 1,240,252000,0,0,3600");
-    assert(modem.getPsm(psm) == Result::Ok && psm.enabled && !psm.networkActiveSeconds);
-    assert(psm.requestedTauSeconds == 252000 && psm.networkTauSeconds == 3600);
+    assert(modem.getPsm(psm) == Result::Ok && psm.enabled && !psm.networkActive.seconds);
+    assert(psm.requestedTau.seconds == 252000 && psm.networkTau.seconds == 3600);
     for (const char *bad : {"+CPSMRDP: 2,1,2,3,4,5", "+CPSMRDP: 1,1,2,3,4",
                             "+CPSMRDP: 1,1,2,3,4,5,6", "+CPSMRDP: 1,0,4294967296,0,0,0"})
     {
         f.expect("AT+CPSMRDP", bad);
-        assert(modem.getPsm(psm) == Result::Failure && psm.requestedTauSeconds == 252000);
+        assert(modem.getPsm(psm) == Result::Failure && psm.requestedTau.seconds == 252000);
     }
     f.expect("AT+CPSMRDP", "+CPSMRDP: 0");
     assert(modem.getPsm(psm) == Result::Ok && !psm.enabled);
-    SIM7080G::Edrx edrx;
+    SIM7080G::EdrxStatus edrx;
     f.expect("AT+CEDRXRDP", "+CEDRXRDP: 0");
     assert(modem.getEdrx(edrx) == Result::NotReady);
     f.expect("AT+CEDRXRDP", "+CEDRXRDP: 5,\"0000\",\"0010\",\"0100\"");
     assert(modem.getEdrx(edrx) == Result::Ok && edrx.radio == SIM7080G::Radio::NbIoT);
-    assert(!strcmp(edrx.requestedCycle, "0000") && !strcmp(edrx.networkCycle, "0010") &&
-           !strcmp(edrx.pagingWindow, "0100"));
+    assert(edrx.requestedCycle.milliseconds == 5120 && edrx.networkCycle.milliseconds == 20480 &&
+           edrx.pagingWindow.milliseconds == 12800);
     for (const char *bad : {"+CEDRXRDP: 1", "+CEDRXRDP: 4,\"101\"", "+CEDRXRDP: 5,\"0112\"",
                             "+CEDRXRDP: 4,\"0010\",", "+CEDRXRDP: 4,\"1000\"x"})
     {
         f.expect("AT+CEDRXRDP", bad);
-        assert(modem.getEdrx(edrx) == Result::Failure && !strcmp(edrx.networkCycle, "0010"));
+        assert(modem.getEdrx(edrx) == Result::Failure && edrx.networkCycle.milliseconds == 20480);
     }
     f.expect("AT+CEDRXRDP", "+CEDRXRDP: 4,\"0011\"");
     assert(modem.getEdrx(edrx) == Result::Ok && edrx.radio == SIM7080G::Radio::CatM);
-    assert(!edrx.networkCycle[0] && !edrx.pagingWindow[0]);
+    assert(!edrx.networkCycle.present && !edrx.pagingWindow.present);
     f.expect("AT+CEDRXS=0");
     assert(modem.disableEdrx() == Result::Ok);
-    assert(modem.deinit() == Result::Ok);
+    assert(modem.detach() == Result::Ok);
     reset();
 }
 
 static void commands()
 {
-    SIM7080G modem;
+    SIM7080G modem{Supply::Boost};
     f.model();
-    assert(modem.init() == Result::Ok);
-    uint8_t rssi = 7, ber = 9;
+    assert(modem.attach() == Result::Ok);
+    SIM7080G::Identity identity = {};
+    f.model();
+    f.expect("AT+CGMR", "SIM7080G-test");
+    assert(modem.getIdentity(identity) == Result::Ok && !strcmp(identity.firmware, "SIM7080G-test"));
+    f.model("SIM7080");
+    f.expect("AT+CGMR", "", Result::Failure);
+    assert(modem.getIdentity(identity) == Result::Failure && !strcmp(identity.model, "SIMCOM_SIM7080G"));
+    SIM7080G::SignalQuality signal = {7, 9};
     f.expect("AT+CSQ", "+CSQ: 32,3");
-    assert(modem.getSignalQuality(rssi, ber) == Result::Failure && rssi == 7 && ber == 9);
+    assert(modem.getSignalQuality(signal) == Result::Failure && signal.rssi == 7 && signal.ber == 9);
     f.expect("AT+CSQ", "+CSQ: 0,99");
-    assert(modem.getSignalQuality(rssi, ber) == Result::Ok && !rssi && ber == 99);
+    assert(modem.getSignalQuality(signal) == Result::Ok && !signal.rssi && signal.ber == 99);
     SIM7080G::Registration state;
     f.expect("AT+CEREG?", "+CEREG: 5");
     assert(modem.getRegistration(state) == Result::Failure);
-    assert(modem.requestPsm("00000000", nullptr) == Result::InvalidArg);
-    assert(modem.requestPsm("0010101\"", "00110000") == Result::InvalidArg);
+    assert(modem.requestPsm({1, 120}) == Result::InvalidArg);
+    assert(modem.requestPsm({240, 7}) == Result::InvalidArg);
     using Radio = SIM7080G::Radio;
-    assert(modem.requestEdrx(Radio::NbIoT, "1234") == Result::InvalidArg);
+    assert(modem.requestEdrx(Radio::NbIoT, 1234) == Result::InvalidArg);
     f.expect("AT+CEDRXS=1,5,\"1010\"", "", Result::Failure);
-    assert(modem.requestEdrx(Radio::NbIoT, "1010") == Result::Failure);
+    assert(modem.requestEdrx(Radio::NbIoT, 327680) == Result::Failure);
     f.expect("AT+CSCLK=1");
-    assert(modem.sleep() == Result::Ok && f.dtr);
+    assert(modem.allowUartSleep() == Result::Ok && f.dtr);
     bool ring;
     assert(modem.isRingActive(ring) == Result::Ok && ring);
-    assert(modem.enableGnss(true) == Result::InvalidState);
+    assert(modem.startGnss() == Result::InvalidState);
     f.expect("AT");
-    assert(modem.wake() == Result::Ok && !f.dtr);
+    assert(modem.wakeUart() == Result::Ok && !f.dtr);
     f.expect("AT+SGPIO=0,4,1,1");
-    assert(modem.enableAntennaBias(true) == Result::Ok);
+    f.expect("AT+CGNSPWR=1", "", Result::Failure);
+    f.expect("AT+SGPIO=0,4,1,0");
+    assert(modem.startGnss(SIM7080G::Antenna::ActiveWithBias) == Result::Failure);
+    f.expect("AT+SGPIO=0,4,1,0");
+    f.expect("AT+CGNSPWR=1");
+    assert(modem.startGnss() == Result::Ok);
 
     SIM7080G::Fix fix = {};
     f.expect("AT+CGNSINF", "+CGNSINF: 1,,,0.000000,0.000000,-18.000,,,1,,");
@@ -399,30 +512,36 @@ static void commands()
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGS=10", "", Result::Ok, "0001000281240000029B32");
     assert(modem.sendSms("42", "€") == Result::Failure); // No message reference.
-    char sender[22], text[321];
+    f.expect("AT+CGNSPWR=0", "", Result::Failure);
+    f.expect("AT+SGPIO=0,4,1,0");
+    assert(modem.stopGnss() == Result::Failure);
+
+    SIM7080G::Sms sms = {};
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGR=3,1", "+CMGR: 0,,18\n0004039121F30008622110000000000465E5672C");
-    assert(modem.readSms(3, sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
-    uint16_t indices[2] = {42, 42};
-    size_t count;
-    bool more;
-    assert(modem.listUnreadSms(nullptr, 1, count, more) == Result::InvalidArg);
-    assert(modem.listUnreadSms(indices, 0, count, more) == Result::InvalidArg);
+    assert(modem.readSms(3, sms) == Result::Failure);
+    SIM7080G::Unread<2> page;
+    const char *records = "+CMGL: 9,0,,19\n+CMGL: 2,0,,19\n+CMGL: 7,0,,19\n+CMGL: 0,0,,19";
     f.expect("AT+CMGF=0");
-    f.expect("AT+CMGL=0,1", "+CMGL: 7,0,,19\n+CMGL: 0,0,,19");
-    assert(modem.listUnreadSms(indices, 2, count, more) == Result::Ok);
-    assert(indices[0] == 7 && indices[1] == 0 && count == 2 && !more);
-    uint16_t index = indices[1];
+    f.expect("AT+CMGL=0,1", records);
+    assert(modem.listUnreadSms(page) == Result::Ok);
+    assert(page.slots[0] == 0 && page.slots[1] == 2 && page.count == 2);
+    assert(page.more && page.nextSlot == 7);
+    uint16_t index = page.slots[0];
+    f.expect("AT+CMGF=0");
+    f.expect("AT+CMGL=0,1", records);
+    assert(modem.listUnreadSms(page, page.nextSlot) == Result::Ok);
+    assert(page.slots[0] == 7 && page.slots[1] == 9 && page.count == 2 && !page.more);
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGR=0,1", "+CMGR: 0,,19\n0004039121F30008622110000000000465E5672C");
-    assert(modem.readSms(index, sender, sizeof(sender), text, sizeof(text)) == Result::Ok);
-    assert(!strcmp(sender, "+123") && !strcmp(text, "日本"));
+    assert(modem.readSms(index, sms) == Result::Ok);
+    assert(!strcmp(sms.sender, "+123") && !strcmp(sms.text, "日本"));
     f.expect("AT+CMGD=0");
     assert(modem.deleteSms(index) == Result::Ok);
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGL=0,1");
-    assert(modem.listUnreadSms(indices, 2, count, more) == Result::Ok && !count && !more);
-    assert(modem.deinit() == Result::Ok);
+    assert(modem.listUnreadSms(page) == Result::Ok && !page.count && !page.more);
+    assert(modem.detach() == Result::Ok);
     reset();
 }
 

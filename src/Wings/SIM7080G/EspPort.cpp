@@ -54,6 +54,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <mutex>
+#include <stdio.h>
 #include <string>
 
 #include <driver/gpio.h>
@@ -61,6 +63,7 @@
 #include <esp_event.h>
 #include <esp_modem_config.h>
 #include <esp_netif.h>
+#include <esp_netif_ppp.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -68,7 +71,7 @@
 
 #include <cxx_include/esp_modem_dte.hpp>
 #include <cxx_include/esp_modem_api.hpp>
-#include <cxx_include/esp_modem_dce_factory.hpp>
+#include <cxx_include/esp_modem_dce_module.hpp>
 
 #include "Response.h"
 
@@ -78,19 +81,63 @@ namespace Wings
 {
 namespace SIM7080GPort
 {
+    struct Context
+    {
+        SIM7080G::Port pins{-1, -1, -1, -1, -1, -1, -1, -1};
+        uint64_t reserved = 0;
+        bool claimed = false;
+        bool synchronized = false;
+        std::shared_ptr<esp_modem::DTE> terminal;
+        esp_netif_t *netif = nullptr;
+        esp_event_handler_instance_t ipEvents = nullptr;
+        esp_event_handler_instance_t pppEvents = nullptr;
+        SemaphoreHandle_t stopped = nullptr;
+        char key[16] = {};
+    };
+
     namespace
     {
-        constexpr gpio_num_t kKey = GPIO_NUM_18;
-        constexpr gpio_num_t kClock = GPIO_NUM_45;
-        constexpr gpio_num_t kDtr = GPIO_NUM_3;
-        constexpr gpio_num_t kStatus = GPIO_NUM_2;
-        constexpr gpio_num_t kRing = GPIO_NUM_8;
-        constexpr uart_port_t kUart = UART_NUM_1;
+        // One slot per controller, including any cleanup that outlives the
+        // public object. The registry lock is never held across modem I/O.
+        Context ports[UART_NUM_MAX];
+        portMUX_TYPE claimLock = portMUX_INITIALIZER_UNLOCKED;
 
-        std::shared_ptr<esp_modem::DTE> terminal;
-        std::unique_ptr<esp_modem::DCE> modem;
-        esp_netif_t *ppp = nullptr;
-        bool synchronized = false;
+        gpio_num_t gpio(const Context &ctx, Pin pin)
+        {
+            const auto &p = ctx.pins;
+            switch (pin)
+            {
+            case Pin::Key: return static_cast<gpio_num_t>(p.pwrKey);
+            case Pin::Clock: return static_cast<gpio_num_t>(p.latchClock);
+            case Pin::Dtr: return static_cast<gpio_num_t>(p.dtr);
+            case Pin::Status: return static_cast<gpio_num_t>(p.status);
+            case Pin::Ring: return static_cast<gpio_num_t>(p.ri);
+            }
+            return GPIO_NUM_NC;
+        }
+
+        uint64_t pinMask(const SIM7080G::Port &p)
+        {
+            uint64_t mask = 0;
+            const int pads[] = {p.tx, p.pwrKey, p.latchClock, p.dtr, p.rx, p.status, p.ri};
+            for (size_t i = 0; i < sizeof(pads) / sizeof(pads[0]); ++i)
+            {
+                int pin = pads[i];
+                if (pin < 0 || pin >= GPIO_NUM_MAX || !GPIO_IS_VALID_GPIO(pin) ||
+                    (i < 4 && !GPIO_IS_VALID_OUTPUT_GPIO(pin))) return 0;
+                uint64_t bit = 1ULL << pin;
+                if (mask & bit) return 0;
+                mask |= bit;
+            }
+            return mask;
+        }
+
+        bool sameWiring(const SIM7080G::Port &a, const SIM7080G::Port &b)
+        {
+            return a.uart == b.uart && a.tx == b.tx && a.rx == b.rx &&
+                   a.pwrKey == b.pwrKey && a.latchClock == b.latchClock &&
+                   a.dtr == b.dtr && a.status == b.status && a.ri == b.ri;
+        }
 
         // Arduino can also be built with a separately locked esp_modem.
         // Its 2.1 headers added context_id alongside serialized UART callback
@@ -107,25 +154,6 @@ namespace SIM7080GPort
             return false;
         }
 
-        class WingModule : public esp_modem::GenericModule
-        {
-        public:
-            using GenericModule::GenericModule;
-
-            bool set_mode(esp_modem::modem_mode mode) override
-            {
-                // After LCP closes, esp_modem looks for NO CARRIER in a single
-                // read. A split indication can leave a command-ready modem on
-                // the escape path. Probe first so +++ cannot prefix an AT line.
-                if (mode == esp_modem::modem_mode::COMMAND_MODE &&
-                    sync() == esp_modem::command_result::OK)
-                {
-                    return true;
-                }
-                return GenericModule::set_mode(mode);
-            }
-        };
-
         uint32_t remaining(uint32_t start, uint32_t timeout)
         {
             uint32_t elapsed = nowMs() - start;
@@ -134,16 +162,17 @@ namespace SIM7080GPort
 
         // Use the DTE byte stream for both normal responses and unterminated
         // prompts. The C API string limit is too small for a full GNSS fix.
-        Result exchange(const char *text, Response &response, uint32_t timeoutMs)
+        Result exchange(Context &ctx, const char *text, Response &response, uint32_t timeoutMs,
+                        bool *dispatched = nullptr)
         {
             // A partial write or a late status cannot be associated with
             // another command. Escape an unfinished SMS editor if possible.
-            auto interrupted = [&response](Result result, bool terminatorSent) {
-                synchronized = false;
+            auto interrupted = [&response, &ctx](Result result, bool terminatorSent) {
+                ctx.synchronized = false;
                 if (response.needsEscape(terminatorSent))
                 {
                     uint8_t escape = 0x1b;
-                    terminal->send(&escape, 1, 0);
+                    ctx.terminal->send(&escape, 1, 0);
                 }
                 return result;
             };
@@ -156,7 +185,7 @@ namespace SIM7080GPort
 
             std::string wire = std::string(text) + response.terminator();
             Result result = Result::NotReady;
-            terminal->on_read([&response, &result, done](uint8_t *data, size_t length) {
+            ctx.terminal->on_read([&response, &result, done](uint8_t *data, size_t length) {
                 if (result == Result::NotReady)
                 {
                     result = response.feed(data, length);
@@ -167,13 +196,14 @@ namespace SIM7080GPort
                 }
                 return esp_modem::command_result::TIMEOUT; // Caller removes the callback.
             });
-            int sent = terminal->send(reinterpret_cast<uint8_t *>(wire.data()), wire.size(), 0);
+            if (dispatched) *dispatched = true; // Even a partial write makes the outcome uncertain.
+            int sent = ctx.terminal->send(reinterpret_cast<uint8_t *>(wire.data()), wire.size(), 0);
             bool complete = sent == static_cast<int>(wire.size()) &&
                             xSemaphoreTake(done, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
             // In esp_modem 2.1 UART callback removal holds the same lock as
             // RX delivery. Even on timeout this drains the callback before
             // the semaphore or the caller's response buffer can go away.
-            terminal->on_read(nullptr);
+            ctx.terminal->on_read(nullptr);
             vSemaphoreDelete(done);
             if (sent != static_cast<int>(wire.size()))
             {
@@ -182,16 +212,16 @@ namespace SIM7080GPort
             return complete ? result : interrupted(Result::Timeout, true);
         }
 
-        Result sync(uint32_t timeoutMs)
+        Result sync(Context &ctx, uint32_t timeoutMs)
         {
             uint32_t start = nowMs();
             while (uint32_t left = remaining(start, timeoutMs))
             {
                 Response response("AT", nullptr, 0);
-                Result result = exchange("AT", response, std::min<uint32_t>(left, 500));
+                Result result = exchange(ctx, "AT", response, std::min<uint32_t>(left, 500));
                 if (result != Result::Timeout)
                 {
-                    synchronized = result == Result::Ok;
+                    ctx.synchronized = result == Result::Ok;
                     return result;
                 }
                 delayMs(10);
@@ -199,98 +229,174 @@ namespace SIM7080GPort
             return Result::Timeout;
         }
 
-        void releasePpp()
+        // esp_modem 2.1's built-in Netif registers its callbacks globally.
+        // Use the DTE with esp_netif directly so every handler has its own
+        // lifetime and checks the interface that actually produced the event.
+        esp_err_t transmit(void *handle, void *data, size_t len)
         {
-            modem.reset();
-            if (ppp)
-            {
-                esp_netif_destroy(ppp);
-                ppp = nullptr;
-            }
+            auto &ctx = *static_cast<Context *>(handle);
+            return ctx.terminal->write(static_cast<uint8_t *>(data), len) == static_cast<int>(len)
+                       ? ESP_OK : ESP_FAIL;
         }
 
-        Result preparePpp(const char *apn)
+        void onPpp(void *arg, esp_event_base_t, int32_t event, void *data)
         {
-            if (esp_netif_init() != ESP_OK)
+            auto &ctx = *static_cast<Context *>(arg);
+            if (!data || event <= NETIF_PPP_ERRORNONE || event >= NETIF_PP_PHASE_OFFSET) return;
+            if (*static_cast<esp_netif_t **>(data) == ctx.netif) xSemaphoreGive(ctx.stopped);
+        }
+
+        void onIp(void *arg, esp_event_base_t base, int32_t event, void *data)
+        {
+            if (!data || (event != IP_EVENT_PPP_GOT_IP && event != IP_EVENT_PPP_LOST_IP)) return;
+            auto &ctx = *static_cast<Context *>(arg);
+            if (static_cast<ip_event_got_ip_t *>(data)->esp_netif != ctx.netif) return;
+            if (event == IP_EVENT_PPP_GOT_IP)
+                esp_netif_action_connected(ctx.netif, base, event, data);
+            else
+                esp_netif_action_disconnected(ctx.netif, base, event, data);
+        }
+
+        void releasePpp(Context &ctx)
+        {
+            if (ctx.ipEvents)
+                esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, ctx.ipEvents);
+            if (ctx.pppEvents)
+                esp_event_handler_instance_unregister(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, ctx.pppEvents);
+            if (ctx.netif) esp_netif_destroy(ctx.netif);
+            if (ctx.stopped) vSemaphoreDelete(ctx.stopped);
+            ctx.ipEvents = ctx.pppEvents = nullptr;
+            ctx.stopped = nullptr;
+            ctx.netif = nullptr;
+        }
+
+        Result preparePpp(Context &ctx)
+        {
             {
-                return Result::Failure;
-            }
-            esp_err_t err = esp_event_loop_create_default();
-            if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
-            {
-                return Result::Failure;
+                // Serialize first-time initialization across independent dials.
+                static std::mutex initLock;
+                std::lock_guard<std::mutex> lock(initLock);
+                if (esp_netif_init() != ESP_OK) return Result::Failure;
+                esp_err_t err = esp_event_loop_create_default();
+                if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return Result::Failure;
             }
 
-            esp_netif_config_t netConfig = ESP_NETIF_DEFAULT_PPP();
-            ppp = esp_netif_new(&netConfig);
-            if (!ppp)
+            esp_netif_config_t config = ESP_NETIF_DEFAULT_PPP();
+            esp_netif_inherent_config_t base = *config.base;
+            snprintf(ctx.key, sizeof(ctx.key), "PF_PPP_%d", ctx.pins.uart);
+            base.if_key = ctx.key;
+            base.if_desc = ctx.key;
+            config.base = &base;
+            esp_netif_driver_ifconfig_t driver = {};
+            driver.handle = &ctx;
+            driver.transmit = transmit;
+            config.driver = &driver;
+            ctx.netif = esp_netif_new(&config);
+            if (!ctx.netif) return Result::Failure;
+            ctx.stopped = xSemaphoreCreateBinary();
+            esp_netif_ppp_config_t ppp = {};
+            ppp.ppp_error_event_enabled = true;
+            if (!ctx.stopped || esp_netif_ppp_set_params(ctx.netif, &ppp) != ESP_OK ||
+                esp_event_handler_instance_register(NETIF_PPP_STATUS, ESP_EVENT_ANY_ID, onPpp,
+                                                    &ctx, &ctx.pppEvents) != ESP_OK ||
+                esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, onIp,
+                                                    &ctx, &ctx.ipEvents) != ESP_OK)
             {
-                return Result::Failure;
-            }
-            esp_modem_dce_config_t config = ESP_MODEM_DCE_DEFAULT_CONFIG(apn);
-            modem = esp_modem::dce_factory::Factory::create_unique_dce_from<WingModule>(
-                &config, terminal, ppp);
-            if (!modem)
-            {
-                releasePpp();
+                releasePpp(ctx);
                 return Result::Failure;
             }
             return Result::Ok;
         }
+
+        Result stopPpp(Context &ctx, uint32_t timeoutMs)
+        {
+            esp_netif_action_stop(ctx.netif, nullptr, 0, nullptr);
+            if (xSemaphoreTake(ctx.stopped, pdMS_TO_TICKS(timeoutMs)) != pdTRUE)
+            {
+                // The stack can still transmit. Keep the interface, UART and
+                // its claim intact until PPP reports that termination finished.
+                return Result::Timeout;
+            }
+            ctx.terminal->set_read_cb(nullptr);
+            releasePpp(ctx);
+            return Result::Ok;
+        }
     }
 
-    Result prepare()
-    {
-        if (!supportsUartCallbacks<esp_modem_dce_config_t>(0) || uart_is_driver_installed(kUart))
-            return Result::InvalidState;
-        // Load low levels before enabling the outputs. A rising clock edge
-        // samples the key and could change an already latched boost supply.
-        if (gpio_set_level(kKey, 0) != ESP_OK || gpio_set_level(kClock, 0) != ESP_OK ||
-            gpio_set_level(kDtr, 0) != ESP_OK)
-        {
-            return Result::Failure;
-        }
+    SIM7080G::Port defaultPort() { return {1, 44, 42, 18, 45, 3, 2, 8}; }
 
+    Result claim(const SIM7080G::Port &wiring, Context *&context)
+    {
+        if (wiring.uart < 0 || wiring.uart >= UART_NUM_MAX) return Result::InvalidArg;
+        const uint64_t mask = pinMask(wiring);
+        if (!mask) return Result::InvalidArg;
+        auto &ctx = ports[wiring.uart];
+        portENTER_CRITICAL(&claimLock);
+        bool conflict = ctx.claimed || (ctx.reserved && !sameWiring(ctx.pins, wiring));
+        for (const auto &other : ports)
+            if (&other != &ctx && (mask & other.reserved)) conflict = true;
+        if (!conflict)
+        {
+            ctx.claimed = true;
+            ctx.reserved = mask;
+            ctx.pins = wiring;
+            context = &ctx;
+        }
+        portEXIT_CRITICAL(&claimLock);
+        return conflict ? Result::InvalidState : Result::Ok;
+    }
+
+    void unclaim(Context &ctx)
+    {
+        portENTER_CRITICAL(&claimLock);
+        if (!ctx.netif) ctx.reserved = 0;
+        ctx.claimed = false;
+        portEXIT_CRITICAL(&claimLock);
+    }
+
+    Result prepare(Context &ctx)
+    {
+        if (ctx.netif)
+        {
+            Result rc = close(ctx);
+            if (rc != Result::Ok) return rc;
+        }
+        if (!supportsUartCallbacks<esp_modem_dce_config_t>(0) ||
+            uart_is_driver_installed(static_cast<uart_port_t>(ctx.pins.uart)))
+            return Result::InvalidState;
+        // Preload low outputs. A rising clock would sample PWRKEY and could
+        // change an already latched supply before the application probes it.
+        if (write(ctx, Pin::Key, false) != Result::Ok || write(ctx, Pin::Clock, false) != Result::Ok ||
+            write(ctx, Pin::Dtr, false) != Result::Ok)
+            return Result::Failure;
+        const auto &p = ctx.pins;
         gpio_config_t config = {};
         config.mode = GPIO_MODE_OUTPUT;
-        config.pin_bit_mask = (1ULL << kKey) | (1ULL << kClock) | (1ULL << kDtr);
-        if (gpio_config(&config) != ESP_OK)
-        {
-            return Result::Failure;
-        }
+        config.pin_bit_mask = (1ULL << p.pwrKey) | (1ULL << p.latchClock) | (1ULL << p.dtr);
+        if (gpio_config(&config) != ESP_OK) return Result::Failure;
         config.mode = GPIO_MODE_INPUT;
-        config.pin_bit_mask = (1ULL << kStatus) | (1ULL << kRing);
+        config.pin_bit_mask = (1ULL << p.status) | (1ULL << p.ri);
         return gpio_config(&config) == ESP_OK ? Result::Ok : Result::Failure;
     }
 
-    void release()
+    void release(Context &ctx)
     {
         // gpio_reset_pin enables a pull-up. Keep the latch inputs inactive.
-        gpio_set_level(kClock, 0);
-        gpio_set_level(kKey, 0);
-        gpio_set_direction(kDtr, GPIO_MODE_INPUT);
+        write(ctx, Pin::Clock, false);
+        write(ctx, Pin::Key, false);
+        if (!ctx.netif) gpio_set_direction(gpio(ctx, Pin::Dtr), GPIO_MODE_INPUT);
     }
 
-    Result write(Pin pin, bool high)
+    Result write(Context &ctx, Pin pin, bool high)
     {
-        gpio_num_t gpio;
-        switch (pin)
-        {
-        case Pin::Key: gpio = kKey; break;
-        case Pin::Clock: gpio = kClock; break;
-        case Pin::Dtr: gpio = kDtr; break;
-        default: return Result::InvalidArg;
-        }
-        return gpio_set_level(gpio, high) == ESP_OK ? Result::Ok : Result::Failure;
+        if (pin != Pin::Key && pin != Pin::Clock && pin != Pin::Dtr) return Result::InvalidArg;
+        return gpio_set_level(gpio(ctx, pin), high) == ESP_OK ? Result::Ok : Result::Failure;
     }
 
-    Result read(Pin pin, bool &high)
+    Result read(Context &ctx, Pin pin, bool &high)
     {
-        if (pin != Pin::Status && pin != Pin::Ring)
-        {
-            return Result::InvalidArg;
-        }
-        high = gpio_get_level(pin == Pin::Status ? kStatus : kRing) != 0;
+        if (pin != Pin::Status && pin != Pin::Ring) return Result::InvalidArg;
+        high = gpio_get_level(gpio(ctx, pin)) != 0;
         return Result::Ok;
     }
 
@@ -305,59 +411,72 @@ namespace SIM7080GPort
         return static_cast<uint32_t>(esp_timer_get_time() / 1000);
     }
 
-    Result open(uint32_t timeoutMs)
+    Result open(Context &ctx, uint32_t timeoutMs)
     {
-        if (modem)
+        if (ctx.netif)
         {
             return Result::InvalidState;
         }
         uint32_t start = nowMs();
-        if (!terminal)
+        if (!ctx.terminal)
         {
             // esp_modem may abort on driver installation failure without C++ exceptions.
-            if (uart_is_driver_installed(kUart))
+            auto uart = static_cast<uart_port_t>(ctx.pins.uart);
+            if (uart_is_driver_installed(uart))
             {
                 return Result::InvalidState;
             }
             esp_modem_dte_config_t config = ESP_MODEM_DTE_DEFAULT_CONFIG();
-            config.uart_config.port_num = kUart;
-            config.uart_config.tx_io_num = GPIO_NUM_44;
-            config.uart_config.rx_io_num = GPIO_NUM_42;
+            config.uart_config.port_num = uart;
+            config.uart_config.tx_io_num = ctx.pins.tx;
+            config.uart_config.rx_io_num = ctx.pins.rx;
             config.uart_config.rts_io_num = UART_PIN_NO_CHANGE;
             config.uart_config.cts_io_num = UART_PIN_NO_CHANGE;
             config.uart_config.flow_control = ESP_MODEM_FLOW_CONTROL_NONE;
             config.uart_config.baud_rate = 115200;
-            terminal = esp_modem::create_uart_dte(&config);
-            if (!terminal)
+            ctx.terminal = esp_modem::create_uart_dte(&config);
+            if (!ctx.terminal)
             {
                 return Result::Failure;
             }
         }
-        Result result = sync(remaining(start, timeoutMs));
+        Result result = sync(ctx, remaining(start, timeoutMs));
         if (result == Result::Ok)
         {
-            result = command("ATE0", nullptr, 0, remaining(start, timeoutMs));
+            result = command(ctx, "ATE0", nullptr, 0, remaining(start, timeoutMs));
         }
         if (result != Result::Ok)
         {
-            terminal.reset();
-            synchronized = false;
+            ctx.terminal.reset();
+            ctx.synchronized = false;
         }
         return result;
     }
 
-    Result close()
+    Result close(Context &ctx)
     {
-        Result result = modem ? disconnect(1000) : Result::Ok;
-        terminal.reset();
-        synchronized = false;
+        ctx.synchronized = false;
+        Result result = ctx.netif ? stopPpp(ctx, 1000) : Result::Ok;
+        if (!ctx.netif) ctx.terminal.reset();
         return result;
     }
 
-    Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
+    bool ready(Context &ctx)
+    {
+        return ctx.terminal && !ctx.netif && ctx.synchronized;
+    }
+
+    Result powerDown(Context &ctx, bool &sent)
+    {
+        if (!ready(ctx)) return Result::InvalidState;
+        Response reply("AT+CPOWD=1", nullptr, 0);
+        return exchange(ctx, "AT+CPOWD=1", reply, 30000, &sent);
+    }
+
+    Result command(Context &ctx, const char *request, char *out, size_t size, uint32_t timeoutMs,
                    const char *smsBody, SmsList *list)
     {
-        if (!terminal || modem || !synchronized)
+        if (!ready(ctx))
         {
             return Result::InvalidState;
         }
@@ -369,90 +488,75 @@ namespace SIM7080GPort
         Result result;
         {
             Response response(request, out, size, smsBody ? Phase::SmsPrompt : Phase::Command, list);
-            result = exchange(request, response, timeoutMs);
+            result = exchange(ctx, request, response, timeoutMs);
         }
         if (smsBody && result == Result::Ok)
         {
             Response submission(request, out, size, Phase::SmsBody);
-            result = exchange(smsBody, submission, remaining(start, timeoutMs));
+            result = exchange(ctx, smsBody, submission, remaining(start, timeoutMs));
         }
         return result;
     }
 
-    bool connected()
+    bool connected(Context &ctx)
     {
         esp_netif_ip_info_t info = {};
-        return ppp && esp_netif_is_netif_up(ppp) &&
-               esp_netif_get_ip_info(ppp, &info) == ESP_OK && info.ip.addr != 0;
+        return ctx.netif && esp_netif_is_netif_up(ctx.netif) &&
+               esp_netif_get_ip_info(ctx.netif, &info) == ESP_OK && info.ip.addr != 0;
     }
 
-    Result connect(const char *apn, uint32_t timeoutMs)
+    int interfaceIndex(Context &ctx)
     {
-        if (!apn)
-        {
-            return Result::InvalidArg;
-        }
-        if (!terminal || modem)
-        {
-            return Result::InvalidState;
-        }
+        return ctx.netif ? esp_netif_get_netif_impl_index(ctx.netif) : -1;
+    }
+
+    Result connect(Context &ctx, const char *apn, uint32_t timeoutMs)
+    {
+        if (!apn) return Result::InvalidArg;
+        if (!ready(ctx)) return Result::InvalidState;
         uint32_t start = nowMs();
         std::string context = std::string("AT+CGDCONT=1,\"IP\",\"") + apn + "\"";
-        Result result = command(context.c_str(), nullptr, 0, timeoutMs);
+        Result result = command(ctx, context.c_str(), nullptr, 0, timeoutMs);
+        if (result != Result::Ok) return result;
+        result = preparePpp(ctx);
+        if (result != Result::Ok) return result;
+
+        Response dial("ATD*99#", nullptr, 0);
+        result = exchange(ctx, "ATD*99#", dial, remaining(start, timeoutMs));
         if (result != Result::Ok)
         {
-            return result;
-        }
-        result = preparePpp(apn);
-        if (result != Result::Ok)
-        {
+            releasePpp(ctx);
             return result;
         }
 
-        // Dial once within the caller's budget. RESUME_DATA_MODE starts PPP
-        // on the established connection without sending another dial command.
-        uint32_t remainingMs = remaining(start, timeoutMs);
-        if (!remainingMs)
-        {
-            releasePpp(); // No dial was sent. The terminal is still in command mode.
-            return Result::Timeout;
-        }
-        Response dial("ATD*99#", nullptr, 0);
-        result = exchange("ATD*99#", dial, remainingMs);
-        if (result == Result::Ok) synchronized = false;
-        if (result != Result::Ok || !modem->set_mode(esp_modem::modem_mode::RESUME_DATA_MODE))
-        {
-            releasePpp();
-            return result == Result::Ok ? Result::Failure : result;
-        }
+        ctx.synchronized = false;
+        ctx.terminal->set_read_cb([&ctx](uint8_t *data, size_t length) {
+            return esp_netif_receive(ctx.netif, data, length, nullptr) == ESP_OK;
+        });
+        esp_netif_action_start(ctx.netif, nullptr, 0, nullptr);
         while (uint32_t left = remaining(start, timeoutMs))
         {
-            if (connected())
-            {
-                return Result::Ok;
-            }
+            if (connected(ctx)) return Result::Ok;
             delayMs(std::min<uint32_t>(left, 50));
         }
-
-        // esp_modem performs synchronous PPP teardown and escape retries
-        // with its own bounded waits outside the connection deadline.
-        disconnect(1000);
+        // PPP cleanup has its own bounded waits outside the dial budget.
+        disconnect(ctx, 5000);
         return Result::Timeout;
     }
 
-    Result disconnect(uint32_t timeoutMs)
+    Result disconnect(Context &ctx, uint32_t timeoutMs)
     {
-        if (!modem)
-        {
-            return Result::Ok;
-        }
-        // DTE::set_read_cb(f) assigns on_data before installing the UART
-        // callback. Drain its old reader first. The transition installs its
-        // own PPP reader before requesting termination, so it sees the ACK.
-        terminal->set_read_cb(nullptr);
-        bool stopped = modem->set_mode(esp_modem::modem_mode::COMMAND_MODE);
-        releasePpp();
-        return stopped ? sync(timeoutMs) : Result::Failure;
+        if (!ctx.netif) return Result::InvalidState;
+        Result result = stopPpp(ctx, timeoutMs);
+        if (result != Result::Ok) return result;
+
+        // A split NO CARRIER can be lost at the PPP/AT boundary. Probe before
+        // using esp_modem's guarded escape so +++ cannot prefix an AT line.
+        if (sync(ctx, 1000) == Result::Ok) return Result::Ok;
+        esp_modem_dce_config_t config = ESP_MODEM_DCE_DEFAULT_CONFIG("");
+        esp_modem::GenericModule module(ctx.terminal, &config);
+        if (!module.set_mode(esp_modem::modem_mode::COMMAND_MODE)) return Result::Failure;
+        return sync(ctx, timeoutMs);
     }
 }
 }

@@ -1,6 +1,12 @@
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/pinctrl/esp32s3-pinctrl.h>
 
+/ {
+    aliases {
+        powerfeather-wing = &powerfeather_wing;
+    };
+};
+
 &pinctrl {
     wing_uart_default: wing_uart_default {
         group1 {
@@ -20,7 +26,7 @@
     pinctrl-0 = <&wing_uart_default>;
     pinctrl-names = "default";
 
-    modem {
+    powerfeather_wing: modem {
         compatible = "powerfeather,sim7080g-wing";
         zephyr,pm-device-runtime-auto;
         key-gpios = <&gpio0 18 GPIO_ACTIVE_HIGH>;

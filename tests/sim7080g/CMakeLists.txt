@@ -10,8 +10,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(sms sms.cpp ${wing}/Sms.cpp)
 add_executable(response response.cpp)
+add_executable(timers timers.cpp)
 add_executable(driver driver.cpp ${wing}/SIM7080G.cpp ${wing}/Sms.cpp)
-foreach(test sms response driver)
+foreach(test sms response driver timers)
     target_include_directories(${test} PRIVATE ${sdk})
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${test} PRIVATE -Wall -Wextra -Werror -pedantic -UNDEBUG

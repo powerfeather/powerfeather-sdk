@@ -157,6 +157,14 @@ namespace SIM7080GPort
             {
                 return Result::NotReady;
             }
+            // CPIN? has one error that unambiguously answers the SIM query.
+            // Preserve it only for this command and a clean response.
+            if (is("+CME ERROR: 10") && !strcmp(_request, "AT+CPIN?") &&
+                !_used && !_overflow && _out && _size > _length)
+            {
+                memcpy(_out, _line, _length + 1);
+                return Result::Ok;
+            }
             if (is("ERROR") || starts("+CME ERROR") || starts("+CMS ERROR") ||
                 is("NO CARRIER") || is("NO DIALTONE") || is("BUSY") || is("NO ANSWER"))
             {
@@ -192,10 +200,8 @@ namespace SIM7080GPort
                     if (!parseNumber(s, index) || !(s = after(s, ",")) ||
                         !parseNumber(s, state) || state != 0 || *s != ',')
                         _overflow = true;
-                    else if (_list->count == _list->capacity)
-                        _list->more = true;
                     else
-                        _list->indices[_list->count++] = index;
+                        _list->add(static_cast<uint16_t>(index));
                 }
                 return Result::NotReady;
             }

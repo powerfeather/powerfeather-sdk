@@ -33,6 +33,7 @@
  */
 
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 #include "Wings/SIM7080G/Response.h"
@@ -70,6 +71,16 @@ static void fragmentedLines()
     Response sim("AT+CPIN?", out, sizeof(out));
     bytewise(sim, "+CPIN: READY\r\n+CPIN: READY\r\nOK\r", Result::Ok);
     assert(strcmp(out, "+CPIN: READY") == 0);
+
+    Response absent("AT+CPIN?", out, sizeof(out));
+    bytewise(absent, "+CME ERROR: 10\r", Result::Ok);
+    assert(!strcmp(out, "+CME ERROR: 10"));
+    Response other("AT+CSQ", out, sizeof(out));
+    bytewise(other, "+CME ERROR: 10\r", Result::Failure);
+    Response blocked("AT+CPIN?", out, sizeof(out));
+    bytewise(blocked, "+CME ERROR: 11\r", Result::Failure);
+    Response contradictory("AT+CPIN?", out, sizeof(out));
+    bytewise(contradictory, "+CPIN: READY\r\n+CME ERROR: 10\r", Result::Failure);
 
     // The registration query parser needs the requested prefix, including
     // notifications with the same prefix that precede the solicited response.
@@ -141,7 +152,7 @@ static void bounds()
 static void mailbox()
 {
     uint16_t indices[4] = {0, 0, 0, 123};
-    SmsList slots = {indices, 3, 0, false};
+    SmsList slots = {indices, 3, 0, false, 0, 0};
     Response list("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     assert(!list.needsEscape(false) && !list.needsEscape(true));
     bytewise(list, "AT+CMGL=0,1\r\n+CMGL: 3,0,,19\r\n", Result::NotReady);
@@ -157,9 +168,24 @@ static void mailbox()
     }
     assert(feed(list, "0004039121F30008622110000000000465E5672C\r\nOK\r\n") == Result::Ok);
     assert(indices[0] == 3 && indices[1] == 4 && indices[2] == 5 && indices[3] == 123);
-    assert(slots.count == 3 && slots.more);
+    assert(slots.count == 3 && slots.more && slots.nextSlot == 6);
 
-    slots = {indices, 3, 0, false};
+    slots = {indices, 2, 0, false, 0, 0};
+    for (uint16_t slot : {9, 2, 7, 2, 65535, 9, 0, 5, 5})
+        slots.add(slot);
+    assert(slots.count == 2 && slots.more && slots.nextSlot == 5);
+    assert(indices[0] == 0 && indices[1] == 2);
+    slots = {indices, 2, 0, false, 7, 0};
+    for (uint16_t slot : {65535, 9, 2, 0, 9, 7})
+        slots.add(slot);
+    assert(slots.count == 2 && slots.more && slots.nextSlot == 65535);
+    assert(indices[0] == 7 && indices[1] == 9);
+    slots = {indices, 1, 0, false, 65535, 0};
+    slots.add(65535);
+    slots.add(65535);
+    assert(slots.count == 1 && !slots.more && indices[0] == 65535);
+
+    slots = {indices, 3, 0, false, 0, 0};
     Response empty("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     assert(feed(empty, "+CMTI: \"SM\",3\r\nOK\r\n") == Result::Ok);
     assert(slots.count == 0 && !slots.more);

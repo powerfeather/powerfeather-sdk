@@ -51,24 +51,26 @@ static int testWing()
     if (gpio_pin_configure(gpio, 4, GPIO_OUTPUT_HIGH)) return 1;
     if (gpio_pin_configure(gpio, 2, GPIO_INPUT)) return 1;
     k_msleep(10);
-    SIM7080G modem;
+    auto supply = scenario == Bypass ? SIM7080G::Supply::Bypass : SIM7080G::Supply::Boost;
+    SIM7080G modem{supply};
+    SIM7080G::Status state;
+    SIM7080G::ShutdownReport report;
     if (scenario == RetainedPpp && gpio_pin_get_raw(gpio, 2))
     {
-        if (modem.init() == Result::Ok) return 1;
+        if (modem.attach() == Result::Ok) return 1;
         printk("PASS retained data safe\n");
         return 0;
     }
-    auto supply = scenario == Bypass ? SIM7080G::Supply::Bypass : SIM7080G::Supply::Boost;
-    Result start = modem.init(SIM7080G::Startup::ColdStart, supply);
+    Result start = modem.startFromKnownOff();
     if (scenario == Miswired && start == Result::Timeout)
     {
         printk("PASS missing UART\n");
         return 0;
     }
     CHECK(start);
-    char model[40];
-    CHECK(modem.getModel(model, sizeof(model)));
-    if (strcmp(model, "SIMCOM_SIM7080")) return 1;
+    SIM7080G::Identity identity;
+    CHECK(modem.getIdentity(identity));
+    if (strcmp(identity.model, "SIMCOM_SIM7080")) return 1;
     printk("PASS CMUX\n");
     if (scenario == Bypass)
     {
@@ -78,8 +80,10 @@ static int testWing()
     }
     if (scenario == ShutdownHung)
     {
-        if (modem.shutdown() != Result::Timeout || !gpio_pin_get_raw(gpio, 2)) return 1;
-        CHECK(modem.deinit());
+        if (modem.shutdown(&report) != Result::Timeout || !gpio_pin_get_raw(gpio, 2)) return 1;
+        if (report.powerDown != SIM7080G::PowerDown::Unconfirmed) return 1;
+        CHECK(modem.getStatus(state));
+        if (state.mode != SIM7080G::Mode::Detached) return 1;
         printk("PASS shutdown timeout\n");
         return 0;
     }
@@ -89,7 +93,7 @@ static int testWing()
         SIM7080G::Registration registration;
         CHECK(modem.getRegistration(registration));
         if (registration != SIM7080G::Registration::Searching) return 1;
-        CHECK(modem.deinit());
+        CHECK(modem.detach());
         printk("PASS registration timeout\n");
         return 0;
     }
@@ -97,22 +101,32 @@ static int testWing()
     {
         if (modem.connect("test.apn", 3200) != Result::Timeout) return 1;
         k_msleep(4000);
-        if (modem.getModel(model, sizeof(model)) != Result::NotReady ||
-            modem.shutdown() != Result::NotReady) return 1;
-        CHECK(modem.deinit());
+        CHECK(modem.getStatus(state));
+        if (state.mode != SIM7080G::Mode::RecoveryRequired ||
+            modem.getIdentity(identity) != Result::InvalidState ||
+            modem.shutdown(&report) != Result::InvalidState ||
+            report.powerDown != SIM7080G::PowerDown::NotAttempted) return 1;
         printk("PASS late CONNECT isolated\n");
         return 0;
     }
     if (scenario == MissingSim || scenario == Denied || scenario == DialFailed)
     {
+        if (scenario == MissingSim)
+        {
+            SIM7080G::SimState sim;
+            CHECK(modem.getSimState(sim));
+            if (sim != SIM7080G::SimState::Absent) return 1;
+        }
         Result result = modem.connect("test.apn", 3000);
-        if (result != (scenario == DialFailed ? Result::Timeout : Result::Failure)) return 1;
+        Result expected = scenario == MissingSim ? Result::NotReady :
+                          scenario == DialFailed ? Result::Timeout : Result::Failure;
+        if (result != expected) return 1;
         if (scenario == DialFailed)
         {
-            if (modem.getModel(model, sizeof(model)) != Result::NotReady) return 1;
+            if (modem.getIdentity(identity) != Result::InvalidState) return 1;
         }
-        else CHECK(modem.getModel(model, sizeof(model)));
-        CHECK(modem.deinit());
+        else CHECK(modem.getIdentity(identity));
+        CHECK(modem.detach());
         printk("PASS rejected connection\n");
         return 0;
     }
@@ -124,46 +138,43 @@ static int testWing()
         k_msleep(50);
         sys_reboot(SYS_REBOOT_WARM);
     }
-    CHECK(modem.enableGnss(true));
+    CHECK(modem.startGnss());
     SIM7080G::Fix fix;
     if (modem.getFix(fix) != Result::NotReady) return 1;
     CHECK(modem.getFix(fix));
-    CHECK(modem.enableGnss(false));
+    CHECK(modem.stopGnss());
     printk("PASS GNSS\n");
-    uint16_t indices[2];
-    size_t count;
-    bool more;
-    CHECK(modem.listUnreadSms(indices, 2, count, more));
-    if (count != 2 || more || indices[0] != 7 || indices[1] != 0) return 1;
-    char sender[22], text[321];
-    CHECK(modem.readSms(indices[1], sender, sizeof(sender), text, sizeof(text)));
-    if (strcmp(sender, "+123") || strcmp(text, "日本")) return 1;
+    SIM7080G::Unread<2> page;
+    CHECK(modem.listUnreadSms(page));
+    if (page.count != 2 || page.more || page.slots[0] != 0 || page.slots[1] != 7) return 1;
+    SIM7080G::Sms sms;
+    CHECK(modem.readSms(page.slots[0], sms));
+    if (strcmp(sms.sender, "+123") || strcmp(sms.text, "日本")) return 1;
     CHECK(modem.sendSms("42", "€"));
     printk("PASS SMS\n");
-    SIM7080G::Psm psm;
-    CHECK(modem.requestPsm("01000111", "00100100"));
+    SIM7080G::PsmStatus psm;
+    CHECK(modem.requestPsm({252000, 240}));
     CHECK(modem.getPsm(psm));
-    if (!psm.enabled || psm.networkActiveSeconds != 120 || psm.networkExtendedTauSeconds != 144000)
+    if (!psm.enabled || psm.networkActive.seconds != 120 || psm.networkExtendedTau.seconds != 144000)
         return 1;
     CHECK(modem.disablePsm());
-    SIM7080G::Edrx edrx;
-    CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, "0010"));
+    SIM7080G::EdrxStatus edrx;
+    CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, 20480));
     CHECK(modem.getEdrx(edrx));
-    if (strcmp(edrx.networkCycle, "0011")) return 1;
-    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, "1010"));
+    if (!edrx.networkCycle.present || edrx.networkCycle.milliseconds != 40960) return 1;
+    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, 327680));
     if (modem.getEdrx(edrx) != Result::NotReady) return 1;
     CHECK(modem.disableEdrx());
     printk("PASS power settings\n");
     CHECK(modem.connect("test.apn", 30000));
-    bool up;
-    CHECK(modem.isConnected(up));
-    if (!up) return 1;
+    CHECK(modem.getStatus(state));
+    if (state.mode != SIM7080G::Mode::Data || !state.hasIpv4) return 1;
     printk("PASS PPP\n");
     if (!testUdp()) return 1;
     printk("PASS DNS and UDP\n");
     CHECK(modem.disconnect());
-    CHECK(modem.sleep());
-    CHECK(modem.wake());
+    CHECK(modem.allowUartSleep());
+    CHECK(modem.wakeUart());
     printk("PASS sleep and wake\n");
     CHECK(modem.shutdown());
     printk("PASS Wing\n");

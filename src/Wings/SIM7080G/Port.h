@@ -34,9 +34,7 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-#include "Utils/Result.h"
+#include "Wings/SIM7080G.h"
 
 namespace PowerFeather
 {
@@ -44,21 +42,27 @@ namespace Wings
 {
 namespace SIM7080GPort
 {
-    // Private platform interface. One fixed Wing socket, calls serialized by the SDK.
     enum class Pin { Key, Clock, Dtr, Status, Ring };
 
-    // Leave D10/D11 low without a positive pulse. Drive DTR low to request wake.
-    Result prepare();
-    void release();
-    Result write(Pin pin, bool high);
-    Result read(Pin pin, bool &high);
+    // Contexts survive the owning object so a failed release can be retried.
+    // Reject conflicts with a live port before touching any GPIO or UART.
+    SIM7080G::Port defaultPort();
+    Result claim(const SIM7080G::Port &wiring, Context *&context);
+    void unclaim(Context &context);
+
+    // Leave PWRKEY and the latch clock low. Drive DTR low to request wake.
+    Result prepare(Context &context);
+    void release(Context &context);
+    Result write(Context &context, Pin pin, bool high);
+    Result read(Context &context, Pin pin, bool &high);
     void delayMs(uint32_t ms);
     uint32_t nowMs();
 
-    // Establish command access at 115200 8N1. Never dial or key the modem here.
-    Result open(uint32_t timeoutMs);
-    // Detach even on error. Finish any deferred cleanup on the next prepare().
-    Result close();
+    Result open(Context &context, uint32_t timeoutMs);
+    bool ready(Context &context);
+    Result close(Context &context);
+    // Only NORMAL POWER DOWN confirms the request. Track dispatch separately.
+    Result powerDown(Context &context, bool &sent);
 
     struct SmsList
     {
@@ -66,20 +70,39 @@ namespace SIM7080GPort
         size_t capacity;
         size_t count;
         bool more;
+        uint16_t firstSlot;
+        uint16_t nextSlot;
+
+        // Keep the smallest distinct eligible indices and the first omitted
+        // index, even if the modem returns an unsorted list with duplicates.
+        void add(uint16_t slot)
+        {
+            if (slot < firstSlot) return;
+            size_t pos = 0;
+            while (pos < count && indices[pos] < slot) ++pos;
+            if (pos < count && indices[pos] == slot) return;
+            if (count == capacity)
+            {
+                uint16_t omitted = pos == count ? slot : indices[count - 1];
+                if (!more || omitted < nextSlot) nextSlot = omitted;
+                more = true;
+                if (pos == count) return;
+            }
+            else ++count;
+            for (size_t i = count - 1; i > pos; --i) indices[i] = indices[i - 1];
+            indices[pos] = slot;
+        }
     };
 
-    // Request excludes the trailing CR. Return only response lines (LF separated),
-    // NUL terminated, with echo and final status removed. Fail on truncation.
-    // A null output with size 0 discards data. A non-null SMS body requires
-    // waiting for the prompt and sending the text followed by Ctrl-Z. A
-    // mailbox list collects only slot numbers from a streaming CMGL reply.
-    Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
-                   const char *smsBody = nullptr, SmsList *list = nullptr);
+    // Request excludes CR. Output excludes echo and final status. An SMS body
+    // needs a prompt and Ctrl-Z. A list drains all records through final OK.
+    Result command(Context &context, const char *request, char *out, size_t size,
+                   uint32_t timeoutMs, const char *smsBody = nullptr, SmsList *list = nullptr);
 
-    // Success requires an IPv4 address on the modem interface itself.
-    Result connect(const char *apn, uint32_t timeoutMs);
-    Result disconnect(uint32_t timeoutMs);
-    bool connected();
+    Result connect(Context &context, const char *apn, uint32_t timeoutMs);
+    Result disconnect(Context &context, uint32_t timeoutMs);
+    bool connected(Context &context);
+    int interfaceIndex(Context &context);
 }
 }
 }

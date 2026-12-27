@@ -35,6 +35,7 @@
 #include "Wings/SIM7080G.h"
 #include "Response.h"
 #include "Sms.h"
+#include "Timers.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -43,67 +44,58 @@ namespace PowerFeather
 {
 namespace Wings
 {
-    namespace Port = SIM7080GPort;
-    using Port::Pin;
-    using Port::after;
-    using Port::parseNumber;
+    namespace Io = SIM7080GPort;
+    namespace Pdu = Sms;
+    using Io::Pin;
+    using Io::after;
+    using Io::parseNumber;
 
     namespace
     {
-        // One physical socket and one command stream, even across instances.
-        // Never spin in a high priority task waiting for a lower priority owner.
-        SIM7080G *owner;
-        unsigned busy;
-        struct Lock
-        {
-            bool held = !__atomic_exchange_n(&busy, 1u, __ATOMIC_ACQUIRE);
-            ~Lock() { if (held) __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE); }
-        };
-
         uint32_t remaining(uint32_t start, uint32_t timeout)
         {
-            uint32_t elapsed = Port::nowMs() - start;
+            uint32_t elapsed = Io::nowMs() - start;
             return elapsed < timeout ? timeout - elapsed : 0;
         }
 
         // Always release the pin, including after a failed assertion.
-        Result pulse(Pin pin, uint32_t ms)
+        Result pulse(Io::Context &ctx, Pin pin, uint32_t ms)
         {
-            Result rc = Port::write(pin, true);
-            if (rc == Result::Ok) Port::delayMs(ms);
-            Result low = Port::write(pin, false);
+            Result rc = Io::write(ctx, pin, true);
+            if (rc == Result::Ok) Io::delayMs(ms);
+            Result low = Io::write(ctx, pin, false);
             return rc == Result::Ok ? low : rc;
         }
 
-        Result start(SIM7080G::Supply supply)
+        Result start(Io::Context &ctx, SIM7080G::Supply supply)
         {
             // U8 holds U7 reset for up to 350 ms after the battery stabilizes.
-            Port::delayMs(360);
+            Io::delayMs(360);
             bool high;
-            Result rc = Port::read(Pin::Status, high);
+            Result rc = Io::read(ctx, Pin::Status, high);
             if (rc != Result::Ok || high) return rc; // Already running. Probe only.
 
             if (supply == SIM7080G::Supply::Boost)
             {
-                rc = Port::write(Pin::Key, true); // D10 is also U7's data input.
-                if (rc == Result::Ok) rc = pulse(Pin::Clock, 1);
-                Result low = Port::write(Pin::Key, false);
+                rc = Io::write(ctx, Pin::Key, true); // D10 is also U7's data input.
+                if (rc == Result::Ok) rc = pulse(ctx, Pin::Clock, 1);
+                Result low = Io::write(ctx, Pin::Key, false);
                 if (rc != Result::Ok) return rc;
                 if (low != Result::Ok) return low;
             }
-            Port::delayMs(30); // At least 20 ms of stable VBAT before PWRKEY.
-            return pulse(Pin::Key, 1100);
+            Io::delayMs(30); // At least 20 ms of stable VBAT before PWRKEY.
+            return pulse(ctx, Pin::Key, 1100);
         }
 
-        Result status(bool expected, uint32_t timeout)
+        Result status(Io::Context &ctx, bool expected, uint32_t timeout)
         {
-            uint32_t start = Port::nowMs();
+            uint32_t start = Io::nowMs();
             do
             {
                 bool high;
-                Result rc = Port::read(Pin::Status, high);
+                Result rc = Io::read(ctx, Pin::Status, high);
                 if (rc != Result::Ok || high == expected) return rc;
-                Port::delayMs(20);
+                Io::delayMs(20);
             } while (remaining(start, timeout));
             return Result::Timeout;
         }
@@ -131,11 +123,16 @@ namespace Wings
             return true;
         }
 
-        Result simState(SIM7080G::SimState &state, uint32_t timeout)
+        Result simState(Io::Context &ctx, SIM7080G::SimState &state, uint32_t timeout)
         {
             char reply[48];
-            Result rc = Port::command("AT+CPIN?", reply, sizeof(reply), timeout);
+            Result rc = Io::command(ctx, "AT+CPIN?", reply, sizeof(reply), timeout);
             if (rc != Result::Ok) return rc;
+            if (!strcmp(reply, "+CME ERROR: 10"))
+            {
+                state = SIM7080G::SimState::Absent;
+                return Result::Ok;
+            }
             const char *s = after(reply, "+CPIN:");
             if (!s || !*s) return Result::Failure;
             if (!strcmp(s, "READY")) state = SIM7080G::SimState::Ready;
@@ -148,10 +145,10 @@ namespace Wings
             return Result::Ok;
         }
 
-        Result registration(SIM7080G::Registration &state, uint32_t timeout)
+        Result registration(Io::Context &ctx, SIM7080G::Registration &state, uint32_t timeout)
         {
             char reply[192];
-            Result rc = Port::command("AT+CEREG?", reply, sizeof(reply), timeout);
+            Result rc = Io::command(ctx, "AT+CEREG?", reply, sizeof(reply), timeout);
             if (rc != Result::Ok) return rc;
 
             // A +CEREG notification can precede the solicited <n>,<stat> line.
@@ -173,136 +170,193 @@ namespace Wings
         }
     }
 
+    // Each Wing serializes its own commands. Other ports remain available
+    // while a modem waits for registration, an SMS prompt or shutdown.
+    class SIM7080G::Lock
+    {
+        SIM7080G &_wing;
+
+    public:
+        const bool held;
+
+        explicit Lock(SIM7080G &wing) : _wing(wing),
+            held(!__atomic_exchange_n(&wing._busy, 1u, __ATOMIC_ACQUIRE)) {}
+
+        ~Lock()
+        {
+            if (!held) return;
+            if ((_wing._mode == Mode::Command || _wing._mode == Mode::UartSleep) &&
+                !Io::ready(*_wing._context))
+                _wing._mode = Mode::RecoveryRequired;
+            __atomic_store_n(&_wing._busy, 0u, __ATOMIC_RELEASE);
+        }
+
+    };
+
+    SIM7080G::SIM7080G(Supply supply) : SIM7080G(Io::defaultPort(), supply) {}
+
+    SIM7080G::SIM7080G(Port port, Supply supply) : _port(port), _supply(supply) {}
+
     SIM7080G::~SIM7080G()
     {
-        // Another instance can briefly hold the lock while checking ownership.
-        // Its rejected call must not leave a dangling owner after destruction.
-        while (__atomic_load_n(&owner, __ATOMIC_ACQUIRE) == this && deinit() == Result::LockFailed)
-            Port::delayMs(1);
+        if (_context) detach();
     }
 
-    Result SIM7080G::init(Startup startup, Supply supply)
-    {
-        Lock lock;
-        if (!lock.held) return Result::LockFailed;
-        if (owner) return Result::InvalidState;
-        if ((startup != Startup::Resume && startup != Startup::ColdStart) ||
-            (supply != Supply::Boost && supply != Supply::Bypass)) return Result::InvalidArg;
+    Result SIM7080G::attach() { return begin(false); }
+    Result SIM7080G::startFromKnownOff() { return begin(true); }
 
-        Result rc = Port::prepare();
+    Result SIM7080G::begin(bool cold)
+    {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        if (_context) return Result::InvalidState;
+        if (_supply != Supply::Boost && _supply != Supply::Bypass) return Result::InvalidArg;
+
+        Io::Context *ctx = nullptr;
+        Result rc = Io::claim(_port, ctx);
         if (rc != Result::Ok) return rc;
-        bool cold = startup == Startup::ColdStart;
-        if (cold) rc = start(supply);
-        if (rc == Result::Ok) rc = status(true, cold ? 10000 : 1000);
-        if (rc == Result::Ok) rc = Port::open(cold ? 15000 : 5000);
+        rc = Io::prepare(*ctx);
+        if (rc != Result::Ok)
+        {
+            Io::unclaim(*ctx);
+            return rc;
+        }
+        if (cold) rc = start(*ctx, _supply);
+        if (rc == Result::Ok) rc = status(*ctx, true, cold ? 10000 : 1000);
+        if (rc == Result::Ok) rc = Io::open(*ctx, cold ? 15000 : 5000);
         if (rc == Result::Ok)
         {
             char model[40];
-            rc = Port::command("AT+CGMM", model, sizeof(model), 3000);
+            rc = Io::command(*ctx, "AT+CGMM", model, sizeof(model), 3000);
             if (rc == Result::Ok && !isModel(model)) rc = Result::Failure;
-            if (rc != Result::Ok) Port::close();
+            if (rc != Result::Ok) Io::close(*ctx);
         }
         if (rc != Result::Ok)
         {
-            // A missing response is ambiguous. Never retry PWRKEY or cut VBAT.
-            Port::release();
+            // An ambiguous probe must never trigger a second pulse or cut VBAT.
+            Io::release(*ctx);
+            Io::unclaim(*ctx);
             return rc;
         }
-        __atomic_store_n(&owner, this, __ATOMIC_RELEASE);
-        _supply = supply;
-        _data = _sleeping = false;
+        _context = ctx;
+        _mode = Mode::Command;
         return Result::Ok;
     }
 
-    Result SIM7080G::deinit()
+    Result SIM7080G::getStatus(Status &out)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (owner != this) return Result::InvalidState;
-        Result rc = _data ? Port::disconnect(5000) : Result::Ok;
-        Result closed = Port::close();
-        Port::release();
-        __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
+        out = {_mode, _mode == Mode::Data && Io::connected(*_context)};
+        return Result::Ok;
+    }
+
+    Result SIM7080G::detach() { return finish(false, nullptr); }
+    Result SIM7080G::shutdown(ShutdownReport *report) { return finish(true, report); }
+
+    Result SIM7080G::finish(bool turnOff, ShutdownReport *out)
+    {
+        ShutdownReport report = {PowerDown::NotAttempted, Result::NotReady, Result::NotReady};
+        if (out) *out = report;
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        if (!_context) return Result::InvalidState;
+
+        // Stop PPP before power-down. A failed transition or an uncertain
+        // command channel precludes any further power command.
+        Result rc = _mode == Mode::Data ? endData() : Result::Ok;
+        report.cleanup = rc;
+        if (turnOff && rc == Result::Ok)
+        {
+            if (_mode == Mode::UartSleep) rc = wake();
+            if (rc == Result::Ok)
+                rc = _mode == Mode::Command ? powerOff(report) : Result::InvalidState;
+        }
+
+        Result closed = Io::close(*_context);
+        if (report.cleanup == Result::Ok) report.cleanup = closed;
+        Io::release(*_context);
+        Io::unclaim(*_context);
+        _context = nullptr;
+        _mode = Mode::Detached;
+        if (out) *out = report;
         return rc == Result::Ok ? closed : rc;
     }
 
-    bool SIM7080G::canCommand() const
+    Result SIM7080G::powerOff(ShutdownReport &report)
     {
-        return owner == this && !_data && !_sleeping;
-    }
-
-    Result SIM7080G::shutdown()
-    {
-        Lock lock;
-        if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
+        Io::Context &ctx = *_context;
         bool high;
-        Result rc = Port::read(Pin::Status, high);
+        Result rc = Io::read(ctx, Pin::Status, high);
         if (rc != Result::Ok) return rc;
-        if (!high) return Result::NotReady;
-        // The port requires NORMAL POWER DOWN. An OK alone is insufficient.
-        rc = Port::command("AT+CPOWD=1", nullptr, 0, 30000);
+        if (!high || !Io::ready(ctx)) return Result::NotReady;
+        bool sent = false;
+        rc = Io::powerDown(ctx, sent);
+        if (sent) report.powerDown = PowerDown::Unconfirmed;
         if (rc != Result::Ok) return rc;
-        rc = status(false, 10000);
+        if (!sent) return Result::Failure;
+        rc = status(ctx, false, 10000);
         if (rc != Result::Ok) return rc;
 
-        // Keep both rails up during the guard interval. VDD_EXT is a test
-        // point, so the application must still verify physical restart timing.
-        Port::delayMs(2100);
-        rc = Port::read(Pin::Status, high);
+        // VDD_EXT is available only at a test point. Retain both rails
+        // through the guard interval and sample translated STATUS again.
+        Io::delayMs(2100);
+        rc = Io::read(ctx, Pin::Status, high);
         if (rc != Result::Ok) return rc;
         if (high) return Result::NotReady;
+        report.powerDown = PowerDown::Confirmed;
         if (_supply == Supply::Boost)
         {
-            rc = Port::write(Pin::Key, false);
-            if (rc == Result::Ok) rc = pulse(Pin::Clock, 1);
+            rc = Io::write(ctx, Pin::Key, false);
+            if (rc == Result::Ok) rc = pulse(ctx, Pin::Clock, 1);
+            report.latch = rc;
         }
-        Result closed = Port::close();
-        Port::release();
-        __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
-        return rc == Result::Ok ? closed : rc;
+        return rc;
     }
 
+    // Called under the instance lock. A lost transport blocks a second
+    // command in the same operation as well as subsequent public calls.
     Result SIM7080G::query(const char *request, char *out, size_t capacity, uint32_t timeoutMs)
     {
-        Lock lock;
+        if (_mode != Mode::Command || !Io::ready(*_context)) return Result::InvalidState;
+        return Io::command(*_context, request, out, capacity, timeoutMs);
+    }
+
+    Result SIM7080G::getIdentity(Identity &identity)
+    {
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        return Port::command(request, out, capacity, timeoutMs);
-    }
-
-    Result SIM7080G::getModel(char *model, size_t capacity)
-    {
-        if (!model || !capacity) return Result::InvalidArg;
-        Result rc = query("AT+CGMM", model, capacity);
-        return rc == Result::Ok && !isModel(model) ? Result::Failure : rc;
-    }
-
-    Result SIM7080G::getFirmware(char *version, size_t capacity)
-    {
-        if (!version || !capacity) return Result::InvalidArg;
-        Result rc = query("AT+CGMR", version, capacity);
-        return rc == Result::Ok && !*version ? Result::Failure : rc;
+        Identity result = {};
+        Result rc = query("AT+CGMM", result.model, sizeof(result.model));
+        if (rc != Result::Ok) return rc;
+        if (!isModel(result.model)) return Result::Failure;
+        rc = query("AT+CGMR", result.firmware, sizeof(result.firmware));
+        if (rc != Result::Ok) return rc;
+        if (!*result.firmware) return Result::Failure;
+        identity = result;
+        return Result::Ok;
     }
 
     Result SIM7080G::getSimState(SimState &state)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        return simState(state, 5000);
+        if (_mode != Mode::Command) return Result::InvalidState;
+        return simState(*_context, state, 5000);
     }
 
     Result SIM7080G::getRegistration(Registration &state)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        return registration(state, 3000);
+        if (_mode != Mode::Command) return Result::InvalidState;
+        return registration(*_context, state, 3000);
     }
 
-    Result SIM7080G::getSignalQuality(uint8_t &rssi, uint8_t &ber)
+    Result SIM7080G::getSignalQuality(SignalQuality &quality)
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char reply[32];
         Result rc = query("AT+CSQ", reply, sizeof(reply));
         if (rc != Result::Ok) return rc;
@@ -310,82 +364,80 @@ namespace Wings
         unsigned a, b;
         if (!parseNumber(s, a) || !(s = after(s, ",")) || !parseNumber(s, b) || *s ||
             (a > 31 && a != 99) || (b > 7 && b != 99)) return Result::Failure;
-        rssi = a;
-        ber = b;
+        quality = {static_cast<uint8_t>(a), static_cast<uint8_t>(b)};
         return Result::Ok;
     }
 
     Result SIM7080G::connect(const char *apn, uint32_t timeoutMs)
     {
         if (!validApn(apn) || !timeoutMs) return Result::InvalidArg;
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        uint32_t start = Port::nowMs();
+        if (_mode != Mode::Command) return Result::InvalidState;
+        uint32_t start = Io::nowMs();
         SimState sim;
-        Result rc = simState(sim, timeoutMs < 5000 ? timeoutMs : 5000);
+        Result rc = simState(*_context, sim, timeoutMs < 5000 ? timeoutMs : 5000);
         if (rc != Result::Ok) return rc;
         if (sim != SimState::Ready) return Result::NotReady;
         while (uint32_t left = remaining(start, timeoutMs))
         {
             Registration state;
-            rc = registration(state, left < 3000 ? left : 3000);
+            rc = registration(*_context, state, left < 3000 ? left : 3000);
             if (rc != Result::Ok) return rc;
             if (state == Registration::Denied) return Result::Failure;
             left = remaining(start, timeoutMs);
             if (!left) break;
             if (state == Registration::Home || state == Registration::Roaming)
             {
-                rc = Port::connect(apn, left);
-                _data = rc == Result::Ok;
+                rc = Io::connect(*_context, apn, left);
+                if (rc == Result::Ok) _mode = Mode::Data;
                 return rc;
             }
-            Port::delayMs(left < 1000 ? left : 1000);
+            Io::delayMs(left < 1000 ? left : 1000);
         }
         return Result::Timeout;
     }
 
-    Result SIM7080G::isConnected(bool &up)
+    Result SIM7080G::getInterfaceIndex(int &index)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (owner != this) return Result::InvalidState;
-        up = _data && Port::connected();
+        if (_mode != Mode::Data) return Result::InvalidState;
+        int value = Io::interfaceIndex(*_context);
+        if (value <= 0) return Result::NotReady;
+        index = value;
         return Result::Ok;
     }
 
     Result SIM7080G::disconnect()
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (owner != this || !_data) return Result::InvalidState;
-        Result rc = Port::disconnect(5000);
-        _data = false;
-        return rc;
+        if (_mode != Mode::Data) return Result::InvalidState;
+        return endData();
     }
 
-    namespace
+    Result SIM7080G::endData()
     {
-        Result selectPdu()
-        {
-            return Port::command("AT+CMGF=0", nullptr, 0, 3000);
-        }
+        Result rc = Io::disconnect(*_context, 5000);
+        _mode = rc == Result::Ok ? Mode::Command : Mode::RecoveryRequired;
+        return rc;
     }
 
     Result SIM7080G::sendSms(const char *number, const char *text)
     {
         char pdu[361];
         size_t bytes;
-        Result rc = Sms::encode(number, text, pdu, sizeof(pdu), bytes);
+        Result rc = Pdu::encode(number, text, pdu, sizeof(pdu), bytes);
         if (rc != Result::Ok) return rc;
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        rc = selectPdu();
+        if (_mode != Mode::Command) return Result::InvalidState;
+        rc = query("AT+CMGF=0");
         if (rc != Result::Ok) return rc;
         char request[24], reply[96];
         snprintf(request, sizeof(request), "AT+CMGS=%u", static_cast<unsigned>(bytes));
-        rc = Port::command(request, reply, sizeof(reply), 65000, pdu);
+        rc = Io::command(*_context, request, reply, sizeof(reply), 65000, pdu);
         if (rc != Result::Ok) return rc;
         const char *s = after(reply, "+CMGS:");
         unsigned reference;
@@ -393,35 +445,35 @@ namespace Wings
                    ? Result::Ok : Result::Failure;
     }
 
-    Result SIM7080G::listUnreadSms(uint16_t *indices, size_t capacity, size_t &count, bool &more)
+    Result SIM7080G::listSlots(uint16_t *slots, size_t capacity, uint16_t firstSlot,
+                              size_t &count, bool &more, uint16_t &nextSlot)
     {
-        if (!indices || !capacity) return Result::InvalidArg;
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        Result rc = selectPdu();
+        Result rc = query("AT+CMGF=0");
         if (rc != Result::Ok) return rc;
-        Port::SmsList list = {indices, capacity, 0, false};
-        rc = Port::command("AT+CMGL=0,1", nullptr, 0, 25000, nullptr, &list);
+        Io::SmsList list = {slots, capacity, 0, false, firstSlot, 0};
+        count = 0;
+        more = false;
+        nextSlot = 0;
+        rc = Io::command(*_context, "AT+CMGL=0,1", nullptr, 0, 25000, nullptr, &list);
         if (rc != Result::Ok) return rc;
         count = list.count;
         more = list.more;
+        nextSlot = list.nextSlot;
         return Result::Ok;
     }
 
-    Result SIM7080G::readSms(uint16_t index, char *sender, size_t senderCapacity,
-                             char *text, size_t textCapacity)
+    Result SIM7080G::readSms(uint16_t index, Sms &message)
     {
-        if (!sender || !senderCapacity || !text || !textCapacity)
-            return Result::InvalidArg;
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        Result rc = selectPdu();
+        if (_mode != Mode::Command) return Result::InvalidState;
+        Result rc = query("AT+CMGF=0");
         if (rc != Result::Ok) return rc;
         char request[24], reply[512];
         snprintf(request, sizeof(request), "AT+CMGR=%u,1", static_cast<unsigned>(index));
-        rc = Port::command(request, reply, sizeof(reply), 5000);
+        rc = Io::command(*_context, request, reply, sizeof(reply), 5000);
         if (rc != Result::Ok) return rc;
 
         char *pdu = strchr(reply, '\n');
@@ -432,11 +484,16 @@ namespace Wings
         if (!parseNumber(s, state) || state > 1 || *s != ',') return Result::Failure;
         s = after(strrchr(s, ','), ",");
         if (!parseNumber(s, bytes) || !bytes || *s) return Result::Failure;
-        return Sms::decode(pdu, sender, senderCapacity, text, textCapacity, bytes);
+        Sms result = {};
+        rc = Pdu::decode(pdu, result.sender, sizeof(result.sender), result.text, sizeof(result.text), bytes);
+        if (rc == Result::Ok) message = result;
+        return rc;
     }
 
     Result SIM7080G::deleteSms(uint16_t index)
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char request[24];
         snprintf(request, sizeof(request), "AT+CMGD=%u", static_cast<unsigned>(index));
         return query(request, nullptr, 0, 5000);
@@ -444,152 +501,135 @@ namespace Wings
 
     Result SIM7080G::enableSmsNotifications(bool enable)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        Result rc = Port::command(enable ? "AT+CNMI=2,1,0,0,0" : "AT+CNMI=0,0,0,0,0",
+        if (_mode != Mode::Command) return Result::InvalidState;
+        Result rc = Io::command(*_context, enable ? "AT+CNMI=2,1,0,0,0" : "AT+CNMI=0,0,0,0,0",
                                   nullptr, 0, 3000);
         if (rc != Result::Ok) return rc;
-        return Port::command(enable ? "AT+CFGRI=1" : "AT+CFGRI=0", nullptr, 0, 3000);
+        return Io::command(*_context, enable ? "AT+CFGRI=1" : "AT+CFGRI=0", nullptr, 0, 3000);
     }
 
     Result SIM7080G::isRingActive(bool &active)
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (owner != this) return Result::InvalidState;
+        if (!_context) return Result::InvalidState;
         bool high;
-        Result rc = Port::read(Pin::Ring, high);
+        Result rc = Io::read(*_context, Pin::Ring, high);
         if (rc == Result::Ok) active = !high;
         return rc;
     }
 
-    Result SIM7080G::sleep()
+    Result SIM7080G::allowUartSleep()
     {
-        Lock lock;
+        Lock lock(*this);
         if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        Result rc = Port::command("AT+CSCLK=1", nullptr, 0, 3000);
+        if (_mode != Mode::Command) return Result::InvalidState;
+        Result rc = Io::command(*_context, "AT+CSCLK=1", nullptr, 0, 3000);
         if (rc != Result::Ok) return rc;
-        rc = Port::write(Pin::Dtr, true);
-        if (rc == Result::Ok) _sleeping = true;
+        rc = Io::write(*_context, Pin::Dtr, true);
+        if (rc == Result::Ok) _mode = Mode::UartSleep;
         return rc;
+    }
+
+    Result SIM7080G::wakeUart()
+    {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        if (_mode != Mode::UartSleep) return Result::InvalidState;
+        return wake();
     }
 
     Result SIM7080G::wake()
     {
-        Lock lock;
-        if (!lock.held) return Result::LockFailed;
-        if (owner != this || !_sleeping) return Result::InvalidState;
-        Result rc = Port::write(Pin::Dtr, false);
+        Result rc = Io::write(*_context, Pin::Dtr, false);
         if (rc != Result::Ok) return rc;
-        Port::delayMs(100);
-        rc = Port::command("AT", nullptr, 0, 3000);
-        if (rc == Result::Ok) _sleeping = false;
+        Io::delayMs(100);
+        rc = Io::command(*_context, "AT", nullptr, 0, 3000);
+        if (rc == Result::Ok) _mode = Mode::Command;
         return rc;
     }
 
-    namespace
+    Result SIM7080G::requestPsm(const PsmRequest &request)
     {
-        bool bits(const char *s, size_t count)
-        {
-            if (!s) return false;
-            for (size_t i = 0; i < count; ++i)
-                if (s[i] != '0' && s[i] != '1') return false;
-            return !s[count];
-        }
-    }
-
-    Result SIM7080G::requestPsm(const char *periodicTau, const char *activeTime)
-    {
-        if (!bits(periodicTau, 8) || !bits(activeTime, 8)) return Result::InvalidArg;
-        Lock lock;
-        if (!lock.held) return Result::LockFailed;
-        if (!canCommand()) return Result::InvalidState;
-        // SIMCom negotiates timers on the transition from disabled to enabled.
-        Result rc = Port::command("AT+CPSMS=0", nullptr, 0, 3000);
+        char tau[9], active[9];
+        Result rc = Timers::encodePsm(request, tau, active);
         if (rc != Result::Ok) return rc;
-        char request[40];
-        snprintf(request, sizeof(request), "AT+CPSMS=1,,,\"%s\",\"%s\"", periodicTau, activeTime);
-        return Port::command(request, nullptr, 0, 3000);
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        // SIMCom negotiates timers on the transition from disabled to enabled.
+        rc = query("AT+CPSMS=0");
+        if (rc != Result::Ok) return rc;
+        char cmd[40];
+        snprintf(cmd, sizeof(cmd), "AT+CPSMS=1,,,\"%s\",\"%s\"", tau, active);
+        return query(cmd);
     }
 
-    Result SIM7080G::getPsm(Psm &parameters)
+    Result SIM7080G::getPsm(PsmStatus &parameters)
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char reply[96];
         Result rc = query("AT+CPSMRDP", reply, sizeof(reply));
-        if (rc != Result::Ok) return rc;
-        const char *s = after(reply, "+CPSMRDP:");
-        unsigned mode, seconds[5] = {};
-        if (!parseNumber(s, mode) || mode > 1) return Result::Failure;
-        if (mode || *s)
-        {
-            for (unsigned &value : seconds)
-                if (!(s = after(s, ",")) || !parseNumber(s, value, UINT32_MAX))
-                    return Result::Failure;
-            if (*s) return Result::Failure;
-        }
-        parameters = {mode != 0, seconds[0], seconds[1], seconds[2], seconds[3], seconds[4]};
-        return Result::Ok;
+        return rc == Result::Ok ? Timers::parsePsm(reply, parameters) : rc;
     }
 
     Result SIM7080G::disablePsm()
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         return query("AT+CPSMS=0");
     }
 
-    Result SIM7080G::requestEdrx(Radio radio, const char *cycle)
+    Result SIM7080G::requestEdrx(Radio radio, uint32_t cycleMs)
     {
-        if ((radio != Radio::CatM && radio != Radio::NbIoT) || !bits(cycle, 4))
-            return Result::InvalidArg;
+        char cycle[5];
+        Result rc = Timers::encodeEdrx(radio, cycleMs, cycle);
+        if (rc != Result::Ok) return rc;
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char request[28];
         snprintf(request, sizeof(request), "AT+CEDRXS=1,%d,\"%s\"", radio == Radio::CatM ? 4 : 5, cycle);
         return query(request);
     }
 
-    Result SIM7080G::getEdrx(Edrx &parameters)
+    Result SIM7080G::getEdrx(EdrxStatus &parameters)
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char reply[64];
         Result rc = query("AT+CEDRXRDP", reply, sizeof(reply));
-        if (rc != Result::Ok) return rc;
-        const char *s = after(reply, "+CEDRXRDP:");
-        unsigned radio;
-        if (!parseNumber(s, radio)) return Result::Failure;
-        if (!radio && !*s) return Result::NotReady;
-        if (radio != 4 && radio != 5) return Result::Failure;
-        Edrx result = {};
-        result.radio = radio == 4 ? Radio::CatM : Radio::NbIoT;
-        char *fields[] = {result.requestedCycle, result.networkCycle, result.pagingWindow};
-        for (char *field : fields)
-        {
-            if (!*s) break;
-            if (!(s = after(s, ",")) || *s++ != '"') return Result::Failure;
-            for (unsigned i = 0; i < 4; ++i)
-            {
-                if (*s != '0' && *s != '1') return Result::Failure;
-                field[i] = *s++;
-            }
-            if (*s++ != '"') return Result::Failure;
-            while (*s == ' ') ++s;
-        }
-        if (*s) return Result::Failure;
-        parameters = result;
-        return Result::Ok;
+        return rc == Result::Ok ? Timers::parseEdrx(reply, parameters) : rc;
     }
 
     Result SIM7080G::disableEdrx()
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         return query("AT+CEDRXS=0");
     }
 
-    Result SIM7080G::enableGnss(bool enable)
+    Result SIM7080G::startGnss(Antenna antenna)
     {
-        return query(enable ? "AT+CGNSPWR=1" : "AT+CGNSPWR=0", nullptr, 0, 10000);
+        if (antenna != Antenna::Passive && antenna != Antenna::ActiveWithBias)
+            return Result::InvalidArg;
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        const bool bias = antenna == Antenna::ActiveWithBias;
+        Result rc = query(bias ? "AT+SGPIO=0,4,1,1" : "AT+SGPIO=0,4,1,0");
+        if (rc == Result::Ok) rc = query("AT+CGNSPWR=1", nullptr, 0, 10000);
+        if (bias && rc != Result::Ok) query("AT+SGPIO=0,4,1,0");
+        return rc;
     }
 
-    Result SIM7080G::enableAntennaBias(bool enable)
+    Result SIM7080G::stopGnss()
     {
-        return query(enable ? "AT+SGPIO=0,4,1,1" : "AT+SGPIO=0,4,1,0");
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
+        Result rc = query("AT+CGNSPWR=0", nullptr, 0, 10000);
+        Result bias = query("AT+SGPIO=0,4,1,0");
+        return rc == Result::Ok ? bias : rc;
     }
 
     namespace
@@ -637,6 +677,8 @@ namespace Wings
 
     Result SIM7080G::getFix(Fix &fix)
     {
+        Lock lock(*this);
+        if (!lock.held) return Result::LockFailed;
         char reply[256];
         Result rc = query("AT+CGNSINF", reply, sizeof(reply));
         if (rc != Result::Ok) return rc;

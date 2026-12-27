@@ -121,7 +121,8 @@ def check_trace(case, trace, framework):
         require(tx.find(b"AT+CPSMS=1") > tx.find(b"AT+CPSMS=0") >= 0, "missing PSM transition")
         # Zephyr can send the trailing CR in a separate CMUX frame on DLCI 3.
         require(tx.count(b"AT+CEDRXRDP") == 2, "missing eDRX network decisions")
-        require(b"AT+SGPIO=" not in tx, "enabled antenna bias without permission")
+        require(b"AT+SGPIO=0,4,1,1" not in tx, "enabled antenna bias without permission")
+        require(tx.count(b"AT+SGPIO=0,4,1,0") == 2, "missing passive antenna bias cleanup")
 
 
 def run(args, case):

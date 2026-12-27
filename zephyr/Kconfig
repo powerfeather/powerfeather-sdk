@@ -8,9 +8,10 @@ config POWERFEATHER_SIM7080G
 	select MODEM_CMUX_DEFAULT_MTU_127
 	select MODEM_CHAT_COMMANDS_CONDITIONAL
 	help
-	  Use the C++ Wing API with a dedicated UART, a CMUX command channel
-	  and on-demand PPP. The application supplies an APN after probing
-	  the SIM. The UART must support 115200 baud, 8N1.
+	  Each Wing needs a dedicated 115200 baud, 8N1 UART, independent
+	  pinctrl routing and distinct control GPIOs. Each modem gets its
+	  own CMUX command channel and on-demand PPP interface. Set
+	  NET_IF_MAX_IPV4_COUNT to cover all IPv4 interfaces in the system.
 
 configdefault MODEM_CELLULAR_APN
 	default "" if POWERFEATHER_SIM7080G

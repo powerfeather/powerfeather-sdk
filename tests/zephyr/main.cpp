@@ -252,6 +252,7 @@ static const char *reply(size_t index, const char *line)
         if (!strcmp(line, "AT")) return "OK\r\n";
         if (!strcmp(line, "AT+CSCLK=1")) return "OK\r\n";
         if (!strcmp(line, "AT+CGMM")) return "AT+CGMM\r\nSIM7080G\r\nOK\r\n";
+        if (!strcmp(line, "AT+CGMR")) return "Revision:1951B02SIM7080\r\nOK\r\n";
         if (!atomic_get(&simReady)) return "+CME ERROR: 10\r\n";
         if (!strcmp(line, "AT+CMGF=0")) return "OK\r\n";
         if (!strcmp(line, "AT+CPIN?")) return "+CPIN: READY\r\nOK\r\n";
@@ -402,16 +403,26 @@ ZTEST(wing, test_wing_lifecycle)
     start_peer();
     zassert_ok(gpio_pin_configure(gpio, 2, GPIO_INPUT));
     zassert_ok(gpio_emul_input_set(gpio, 2, 1));
-    SIM7080G modem;
-    zassert_equal(modem.init(), Result::Ok);
+    using Mode = SIM7080G::Mode;
+    using Supply = SIM7080G::Supply;
+    SIM7080G::Status status;
+    SIM7080G::ShutdownReport report;
+    SIM7080G modem{Supply::Boost};
+    zassert_equal(modem.attach(), Result::Ok);
     zassert_equal(gpio_emul_output_get(gpio, 18), 0);
     zassert_equal(gpio_emul_output_get(gpio, 19), 0);
-    char out[32];
-    zassert_equal(modem.getModel(out, sizeof(out)), Result::Ok);
-    zassert_equal(strcmp(out, "SIM7080G"), 0);
+    {
+        SIM7080G conflict{{DEVICE_DT_GET(DT_NODELABEL(wing))}, Supply::Bypass};
+        zassert_equal(conflict.startFromKnownOff(), Result::InvalidState);
+        zassert_equal(conflict.shutdown(), Result::InvalidState);
+    }
+    SIM7080G::Identity identity;
+    zassert_equal(modem.getIdentity(identity), Result::Ok);
+    zassert_equal(strcmp(identity.model, "SIM7080G"), 0);
     SIM7080G::SimState sim;
-    zassert_equal(modem.getSimState(sim), Result::Failure);
-    zassert_equal(modem.connect("test.apn"), Result::Failure);
+    zassert_equal(modem.getSimState(sim), Result::Ok);
+    zassert_equal(sim, SIM7080G::SimState::Absent);
+    zassert_equal(modem.connect("test.apn"), Result::NotReady);
     zassert_false(net_if_is_admin_up(ppp));
     zassert_equal(atomic_get(&contexts), 0);
     zassert_equal(atomic_get(&dials), 0);
@@ -430,31 +441,35 @@ ZTEST(wing, test_wing_lifecycle)
     const uint8_t late[] = "CONNECT\r\n";
     zassert_equal(modem_pipe_transmit(channels[2].pipe, late, sizeof(late) - 1), sizeof(late) - 1);
     k_msleep(100);
-    zassert_equal(modem.sleep(), Result::NotReady);
-    zassert_equal(modem.connect("test.apn", 2000), Result::NotReady);
+    zassert_equal(modem.allowUartSleep(), Result::InvalidState);
+    zassert_equal(modem.connect("test.apn", 2000), Result::InvalidState);
     zassert_equal(atomic_get(&contexts), 1);
     zassert_equal(atomic_get(&dials), 1);
     zassert_false(net_if_is_admin_up(ppp));
-    bool up;
-    zassert_equal(modem.isConnected(up), Result::Ok);
-    zassert_false(up);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_false(status.hasIpv4);
+    zassert_equal(status.mode, Mode::RecoveryRequired);
+    zassert_equal(modem.detach(), Result::Ok);
     stop_peer();
     start_peer();
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.getModel(out, sizeof(out)), Result::Ok);
-    zassert_equal(modem.sleep(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.getIdentity(identity), Result::Ok);
+    zassert_equal(modem.allowUartSleep(), Result::Ok);
     zassert_equal(gpio_emul_output_get(gpio, 3), 1);
     k_msleep(3000);
     zassert_equal(atomic_get(&polls), 0);
-    zassert_equal(modem.wake(), Result::Ok);
+    zassert_equal(modem.wakeUart(), Result::Ok);
     zassert_equal(gpio_emul_output_get(gpio, 3), 0);
 
     atomic_set(&allowConnect, 1);
     zassert_equal(modem.connect("test.apn", 15000), Result::Ok);
     zassert_true(atomic_get(&polls) > 0);
-    zassert_equal(modem.isConnected(up), Result::Ok);
-    zassert_true(up);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_true(status.hasIpv4);
+    zassert_equal(status.mode, Mode::Data);
+    int index;
+    zassert_equal(modem.getInterfaceIndex(index), Result::Ok);
+    zassert_equal(index, net_if_get_by_iface(ppp));
     const auto *ip = net_if_ipv4_get_global_addr(ppp, NET_ADDR_PREFERRED);
     zassert_not_null(ip);
     const uint8_t expected[] = {192, 0, 2, 2};
@@ -463,15 +478,15 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_equal(disconnected, Result::Ok, "rc=%d terminations=%ld unexpected=%ld",
                   static_cast<int>(disconnected), (long)atomic_get(&terminations),
                   (long)atomic_get(&unexpected));
-    zassert_equal(modem.sleep(), Result::Ok);
+    zassert_equal(modem.allowUartSleep(), Result::Ok);
     zassert_equal(gpio_emul_output_get(gpio, 3), 1);
     k_msleep(3000);
-    zassert_equal(modem.wake(), Result::Ok);
+    zassert_equal(modem.wakeUart(), Result::Ok);
     zassert_equal(atomic_get(&terminations), 1);
     zassert_false(net_if_is_admin_up(ppp));
     zassert_equal(atomic_get(&dials), 2);
-    zassert_equal(modem.getModel(out, sizeof(out)), Result::Ok);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(modem.getIdentity(identity), Result::Ok);
+    zassert_equal(modem.detach(), Result::Ok);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 0);
     zassert_equal(atomic_get(&latchClocks), 0);
@@ -484,7 +499,7 @@ ZTEST(wing, test_wing_lifecycle)
         atomic_clear(&cancellations);
         atomic_clear(&submissions);
         start_peer();
-        zassert_equal(modem.init(), Result::Ok);
+        zassert_equal(modem.attach(), Result::Ok);
         atomic_set(fault, 1);
         const Result expected = fault == &interruptSms ? Result::Failure : Result::Timeout;
         zassert_equal(modem.sendSms("42", "€"), expected);
@@ -495,30 +510,33 @@ ZTEST(wing, test_wing_lifecycle)
         // could create a duplicate.
         zassert_equal(atomic_get(&cancellations), fault == &ignoreReceipt ? 0 : 1);
         zassert_equal(atomic_get(&submissions), fault == &ignoreReceipt ? 1 : 0);
-        zassert_equal(modem.getModel(out, sizeof(out)), Result::NotReady);
-        zassert_equal(modem.shutdown(), Result::NotReady);
-        zassert_equal(modem.deinit(), Result::Ok);
+        zassert_equal(modem.getIdentity(identity), Result::InvalidState);
+        zassert_equal(modem.shutdown(&report), Result::InvalidState);
+        zassert_equal(report.powerDown, SIM7080G::PowerDown::NotAttempted);
+        zassert_equal(report.cleanup, Result::Ok);
         stop_peer();
     }
 
     // After a failed PM put, retry the outstanding release on the next init.
     start_peer();
-    zassert_equal(modem.init(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
     atomic_set(&failSuspend, 1);
-    zassert_equal(modem.deinit(), Result::Failure);
+    zassert_equal(modem.detach(), Result::Failure);
     zassert_equal(pm_device_runtime_usage(DEVICE_DT_GET(DT_NODELABEL(wing))), 1);
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.detach(), Result::Ok);
     zassert_equal(pm_device_runtime_usage(DEVICE_DT_GET(DT_NODELABEL(wing))), 0);
     stop_peer();
 
     // A local CMUX close event does not prove that the peer is in AT mode.
     start_peer();
-    zassert_equal(modem.init(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
     atomic_set(&ignoreProbe, 1);
-    zassert_equal(modem.shutdown(), Result::Timeout);
+    zassert_equal(modem.shutdown(&report), Result::Timeout);
     atomic_clear(&ignoreProbe);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(report.cleanup, Result::Ok);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_equal(status.mode, Mode::Detached);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 0);
     zassert_equal(atomic_get(&latchClocks), 0);
@@ -526,9 +544,11 @@ ZTEST(wing, test_wing_lifecycle)
     // A delayed driver cannot start shutdown after the one-shot request expires.
     start_peer();
     atomic_set(&delayShutdown, 1);
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.shutdown(), Result::Timeout);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.shutdown(&report), Result::Timeout);
+    zassert_equal(report.cleanup, Result::Ok);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_equal(status.mode, Mode::Detached);
     stop_peer();
     atomic_clear(&delayShutdown);
     zassert_equal(atomic_get(&shutdowns), 0);
@@ -536,19 +556,21 @@ ZTEST(wing, test_wing_lifecycle)
 
     // Neither OK nor a low translated STATUS proves the modem is off.
     start_peer();
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.shutdown(), Result::Timeout);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.shutdown(&report), Result::Timeout);
     zassert_equal(atomic_get(&shutdowns), 1);
     zassert_equal(atomic_get(&latchClocks), 0);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(report.cleanup, Result::Ok);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_equal(status.mode, Mode::Detached);
     stop_peer();
 
     // A fresh session must not inherit a stale shutdown request.
     start_peer();
     zassert_ok(gpio_emul_input_set(gpio, 2, 1));
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.sleep(), Result::Ok);
-    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.allowUartSleep(), Result::Ok);
+    zassert_equal(modem.detach(), Result::Ok);
     zassert_equal(gpio_emul_output_get(gpio, 3), 1);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 1);
@@ -556,8 +578,10 @@ ZTEST(wing, test_wing_lifecycle)
 
     start_peer();
     atomic_set(&confirmShutdown, 1);
-    zassert_equal(modem.init(), Result::Ok);
-    zassert_equal(modem.shutdown(), Result::Ok);
+    zassert_equal(modem.attach(), Result::Ok);
+    zassert_equal(modem.shutdown(&report), Result::Ok);
+    zassert_equal(report.powerDown, SIM7080G::PowerDown::Confirmed);
+    zassert_equal(report.latch, Result::Ok);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 2);
     zassert_equal(atomic_get(&latchClocks), 1);

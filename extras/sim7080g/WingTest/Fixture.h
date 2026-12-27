@@ -62,21 +62,23 @@ static void exerciseWing()
     // The board fixture has a 3V3 switch but no charger or fuel gauge.
     EXPECT(gpio_set_direction(GPIO_NUM_4, GPIO_MODE_OUTPUT) == ESP_OK);
     EXPECT(gpio_set_level(GPIO_NUM_4, 1) == ESP_OK);
-    SIM7080G modem;
-    char model[48];
+    auto supply = scenario == Bypass ? SIM7080G::Supply::Bypass : SIM7080G::Supply::Boost;
+    SIM7080G modem{supply};
+    SIM7080G::Status state;
+    SIM7080G::ShutdownReport report;
+    SIM7080G::Identity identity;
     if (esp_reset_reason() != ESP_RST_SW)
     {
-        EXPECT(modem.init() == Result::Timeout); // No keying on an ambiguous STATUS.
+        EXPECT(modem.attach() == Result::Timeout); // No keying on an ambiguous STATUS.
         if (scenario == Miswired)
         {
-            EXPECT(modem.init(SIM7080G::Startup::ColdStart) == Result::Timeout);
+            EXPECT(modem.startFromKnownOff() == Result::Timeout);
             esp_rom_printf("PASS missing UART\n");
             return;
         }
-        auto supply = scenario == Bypass ? SIM7080G::Supply::Bypass : SIM7080G::Supply::Boost;
-        CHECK(modem.init(SIM7080G::Startup::ColdStart, supply));
-        CHECK(modem.getModel(model, sizeof(model)));
-        EXPECT(!strcmp(model, "SIMCOM_SIM7080"));
+        CHECK(modem.startFromKnownOff());
+        CHECK(modem.getIdentity(identity));
+        EXPECT(!strcmp(identity.model, "SIMCOM_SIM7080"));
         esp_rom_printf("PASS cold start\n");
         if (scenario == Bypass)
         {
@@ -86,9 +88,11 @@ static void exerciseWing()
         }
         if (scenario == ShutdownHung)
         {
-            EXPECT(modem.shutdown() == Result::Timeout);
+            EXPECT(modem.shutdown(&report) == Result::Timeout);
+            EXPECT(report.powerDown == SIM7080G::PowerDown::Unconfirmed);
             EXPECT(gpio_get_level(GPIO_NUM_2));
-            CHECK(modem.deinit());
+            CHECK(modem.getStatus(state));
+            EXPECT(state.mode == SIM7080G::Mode::Detached);
             esp_rom_printf("PASS shutdown timeout\n");
             return;
         }
@@ -98,7 +102,7 @@ static void exerciseWing()
             SIM7080G::Registration registration;
             CHECK(modem.getRegistration(registration));
             EXPECT(registration == SIM7080G::Registration::Searching);
-            CHECK(modem.deinit());
+            CHECK(modem.detach());
             esp_rom_printf("PASS registration timeout\n");
             return;
         }
@@ -106,17 +110,26 @@ static void exerciseWing()
         {
             EXPECT(modem.connect("test.apn", 3200) == Result::Timeout);
             vTaskDelay(pdMS_TO_TICKS(4000)); // The late CONNECT is now on the wire.
-            EXPECT(modem.getModel(model, sizeof(model)) == Result::InvalidState);
-            EXPECT(modem.shutdown() == Result::InvalidState);
-            CHECK(modem.deinit());
+            EXPECT(modem.getIdentity(identity) == Result::InvalidState);
+            CHECK(modem.getStatus(state));
+            EXPECT(state.mode == SIM7080G::Mode::RecoveryRequired);
+            EXPECT(modem.shutdown(&report) == Result::InvalidState);
+            EXPECT(report.powerDown == SIM7080G::PowerDown::NotAttempted);
             esp_rom_printf("PASS late CONNECT isolated\n");
             return;
         }
         if (scenario == MissingSim || scenario == Denied || scenario == DialFailed)
         {
-            EXPECT(modem.connect("test.apn", 5000) == Result::Failure);
-            CHECK(modem.getModel(model, sizeof(model)));
-            CHECK(modem.deinit());
+            if (scenario == MissingSim)
+            {
+                SIM7080G::SimState sim;
+                CHECK(modem.getSimState(sim));
+                EXPECT(sim == SIM7080G::SimState::Absent);
+            }
+            Result expected = scenario == MissingSim ? Result::NotReady : Result::Failure;
+            EXPECT(modem.connect("test.apn", 5000) == expected);
+            CHECK(modem.getIdentity(identity));
+            CHECK(modem.detach());
             esp_rom_printf("PASS rejected connection\n");
             return;
         }
@@ -133,27 +146,27 @@ static void exerciseWing()
     if (scenario == RetainedPpp)
     {
         // A raw AT probe cannot take ownership of a live PPP session.
-        EXPECT(modem.init() == Result::Timeout);
+        EXPECT(modem.attach() == Result::Timeout);
         esp_rom_printf("PASS retained data safe\n");
         return;
     }
     EXPECT(scenario == Normal);
     EXPECT(gpio_set_level(GPIO_NUM_4, 0) == ESP_OK); // Translators disabled.
-    EXPECT(modem.init() == Result::Timeout);
+    EXPECT(modem.attach() == Result::Timeout);
     EXPECT(gpio_set_level(GPIO_NUM_4, 1) == ESP_OK);
-    CHECK(modem.init());
+    CHECK(modem.attach());
     esp_rom_printf("PASS retained start\n");
-    CHECK(modem.getFirmware(model, sizeof(model)));
-    EXPECT(strstr(model, "SIM7080"));
-    uint8_t rssi, ber;
-    CHECK(modem.getSignalQuality(rssi, ber));
-    EXPECT(rssi == 21 && ber == 99);
+    CHECK(modem.getIdentity(identity));
+    EXPECT(strstr(identity.firmware, "SIM7080"));
+    SIM7080G::SignalQuality signal;
+    CHECK(modem.getSignalQuality(signal));
+    EXPECT(signal.rssi == 21 && signal.ber == 99);
     SIM7080G::SimState sim;
     CHECK(modem.getSimState(sim));
     EXPECT(sim == SIM7080G::SimState::Ready);
 
     CHECK(modem.enableSmsNotifications(true));
-    CHECK(modem.enableGnss(true));
+    CHECK(modem.startGnss());
     SIM7080G::Fix fix;
     EXPECT(modem.getFix(fix) == Result::NotReady);
     CHECK(modem.getFix(fix)); // The modem also announces an incoming SMS here.
@@ -163,64 +176,63 @@ static void exerciseWing()
     bool ring;
     CHECK(modem.isRingActive(ring));
     EXPECT(ring);
-    CHECK(modem.enableGnss(false));
+    CHECK(modem.stopGnss());
     esp_rom_printf("PASS GNSS and RI\n");
 
-    uint16_t indices[2];
-    size_t count;
-    bool more;
-    CHECK(modem.listUnreadSms(indices, 1, count, more));
-    EXPECT(count == 1 && indices[0] == 7 && more);
-    CHECK(modem.listUnreadSms(indices, 2, count, more));
-    EXPECT(count == 2 && indices[0] == 7 && indices[1] == 0 && !more);
-    char sender[22], text[321];
-    EXPECT(modem.readSms(indices[0], sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
-    CHECK(modem.readSms(indices[1], sender, sizeof(sender), text, sizeof(text)));
-    EXPECT(!strcmp(sender, "+123") && !strcmp(text, "日本"));
+    SIM7080G::Unread<1> page;
+    CHECK(modem.listUnreadSms(page));
+    EXPECT(page.count == 1 && page.slots[0] == 0 && page.more && page.nextSlot == 7);
+    SIM7080G::Sms sms;
+    CHECK(modem.readSms(page.slots[0], sms));
+    EXPECT(!strcmp(sms.sender, "+123") && !strcmp(sms.text, "日本"));
+    CHECK(modem.listUnreadSms(page, page.nextSlot));
+    EXPECT(page.count == 1 && page.slots[0] == 7 && !page.more);
+    EXPECT(modem.readSms(page.slots[0], sms) == Result::Failure);
 #ifndef ARDUINO
     // The IDF fixture interrupts this write before Ctrl-Z reaches the modem.
     EXPECT(modem.sendSms("42", "€") == Result::Failure);
-    EXPECT(modem.getModel(model, sizeof(model)) == Result::InvalidState);
-    EXPECT(modem.shutdown() == Result::InvalidState);
-    CHECK(modem.deinit());
-    CHECK(modem.init());
+    EXPECT(modem.getIdentity(identity) == Result::InvalidState);
+    CHECK(modem.getStatus(state));
+    EXPECT(state.mode == SIM7080G::Mode::RecoveryRequired);
+    CHECK(modem.detach());
+    CHECK(modem.attach());
     esp_rom_printf("PASS interrupted SMS\n");
 #endif
     CHECK(modem.sendSms("42", "€"));
-    CHECK(modem.deleteSms(indices[1]));
-    CHECK(modem.listUnreadSms(indices, 2, count, more));
-    EXPECT(count == 1 && indices[0] == 7 && !more);
+    CHECK(modem.deleteSms(0));
+    CHECK(modem.listUnreadSms(page));
+    EXPECT(page.count == 1 && page.slots[0] == 7 && !page.more);
     CHECK(modem.enableSmsNotifications(false));
     esp_rom_printf("PASS SMS\n");
 
-    CHECK(modem.requestPsm("01000111", "00100100"));
-    SIM7080G::Psm psm;
+    CHECK(modem.requestPsm({252000, 240}));
+    SIM7080G::PsmStatus psm;
     CHECK(modem.getPsm(psm));
-    EXPECT(psm.enabled && psm.requestedTauSeconds == 252000 && psm.requestedActiveSeconds == 240);
-    EXPECT(psm.networkActiveSeconds == 120 && psm.networkExtendedTauSeconds == 144000);
+    EXPECT(psm.enabled && psm.requestedTau.seconds == 252000 && psm.requestedActive.seconds == 240);
+    EXPECT(psm.networkActive.seconds == 120 && psm.networkExtendedTau.seconds == 144000);
     CHECK(modem.disablePsm());
     CHECK(modem.getPsm(psm));
     EXPECT(!psm.enabled);
-    SIM7080G::Edrx edrx;
-    CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, "0010"));
+    SIM7080G::EdrxStatus edrx;
+    CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, 20480));
     CHECK(modem.getEdrx(edrx));
-    EXPECT(!strcmp(edrx.requestedCycle, "0010") && !strcmp(edrx.networkCycle, "0011"));
-    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, "1010"));
+    EXPECT(edrx.requestedCycle.milliseconds == 20480 && edrx.networkCycle.milliseconds == 40960);
+    EXPECT(edrx.pagingWindow.present && edrx.pagingWindow.milliseconds == 6400);
+    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, 327680));
     EXPECT(modem.getEdrx(edrx) == Result::NotReady);
     CHECK(modem.disableEdrx());
-    CHECK(modem.sleep());
+    CHECK(modem.allowUartSleep());
     EXPECT(modem.getSimState(sim) == Result::InvalidState);
-    CHECK(modem.wake());
+    CHECK(modem.wakeUart());
     esp_rom_printf("PASS power settings\n");
 
-    bool up;
-    CHECK(modem.isConnected(up));
-    EXPECT(!up);
+    CHECK(modem.getStatus(state));
+    EXPECT(state.mode == SIM7080G::Mode::Command && !state.hasIpv4);
     EXPECT(modem.connect("invalid\"\r") == Result::InvalidArg);
     CHECK(modem.connect("test.apn", 30000));
-    CHECK(modem.isConnected(up));
-    EXPECT(up);
-    EXPECT(modem.getModel(model, sizeof(model)) == Result::InvalidState);
+    CHECK(modem.getStatus(state));
+    EXPECT(state.mode == SIM7080G::Mode::Data && state.hasIpv4);
+    EXPECT(modem.getIdentity(identity) == Result::InvalidState);
     esp_rom_printf("PASS PPP\n");
     EXPECT(testUdp());
     esp_rom_printf("PASS DNS and UDP\n");
@@ -229,7 +241,7 @@ static void exerciseWing()
     esp_rom_printf("PASS HTTPS\n");
 #endif
     CHECK(modem.disconnect());
-    CHECK(modem.getModel(model, sizeof(model)));
+    CHECK(modem.getIdentity(identity));
     esp_rom_printf("PASS disconnect\n");
     CHECK(modem.connect("test.apn", 30000));
     EXPECT(testUdp());

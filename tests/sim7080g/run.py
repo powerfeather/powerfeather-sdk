@@ -44,7 +44,8 @@ def board_for(case, part):
     return board, selection
 
 
-def check_trace(case, trace, zephyr):
+def check_trace(case, trace, framework):
+    zephyr = framework == "zephyr"
     key = False
     clock_data, widths = [], []
     key_rise = status_fall = None
@@ -113,6 +114,10 @@ def check_trace(case, trace, zephyr):
         else:
             require(rx.count(b"NO CARRIER") == 2, "missing PPP hangup")
         require(b"AT+CMGS=10" in tx and b"AT+CGNSINF" in tx, "missing SMS or GNSS")
+        if framework == "idf":
+            require(tx.count(b"AT+CMGS=10\r000100\x1b") == 1, "partial SMS was not cancelled")
+            require(tx.count(b"AT+CMGS=10\r0001000281240000029B32\x1a") == 1,
+                    "expected exactly one SMS submission")
         require(tx.find(b"AT+CPSMS=1") > tx.find(b"AT+CPSMS=0") >= 0, "missing PSM transition")
         # Zephyr can send the trailing CR in a separate CMUX frame on DLCI 3.
         require(tx.count(b"AT+CEDRXRDP") == 2, "missing eDRX network decisions")
@@ -149,10 +154,11 @@ def run(args, case):
                        "PPP", "DNS and UDP", "disconnect", "reconnect"]:
             require(f"PASS {marker}" in lines, f"missing {marker} check")
         if args.framework == "idf":
+            require("PASS interrupted SMS" in lines, "missing short write test")
             require("PASS HTTPS" in lines, "HTTPS request did not complete")
     if case == "retained_ppp":
         require("PASS data before reset" in lines, "reset without a data session")
-    check_trace(case, trace.read_text(), zephyr)
+    check_trace(case, trace.read_text(), args.framework)
 
 
 def main():

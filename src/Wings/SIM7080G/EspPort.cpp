@@ -134,18 +134,27 @@ namespace SIM7080GPort
 
         // Use the DTE byte stream for both normal responses and unterminated
         // prompts. The C API string limit is too small for a full GNSS fix.
-        Result exchange(std::string wire, Response &response, uint32_t timeoutMs)
+        Result exchange(const char *text, Response &response, uint32_t timeoutMs)
         {
-            if (!timeoutMs)
-            {
-                return Result::Timeout;
-            }
-            SemaphoreHandle_t done = xSemaphoreCreateBinary();
+            // A partial write or a late status cannot be associated with
+            // another command. Escape an unfinished SMS editor if possible.
+            auto interrupted = [&response](Result result, bool terminatorSent) {
+                synchronized = false;
+                if (response.needsEscape(terminatorSent))
+                {
+                    uint8_t escape = 0x1b;
+                    terminal->send(&escape, 1, 0);
+                }
+                return result;
+            };
+            SemaphoreHandle_t done = timeoutMs ? xSemaphoreCreateBinary() : nullptr;
             if (!done)
             {
-                return Result::Failure;
+                Result error = timeoutMs ? Result::Failure : Result::Timeout;
+                return response.inSmsEditor() ? interrupted(error, false) : error;
             }
 
+            std::string wire = std::string(text) + response.terminator();
             Result result = Result::NotReady;
             terminal->on_read([&response, &result, done](uint8_t *data, size_t length) {
                 if (result == Result::NotReady)
@@ -168,9 +177,9 @@ namespace SIM7080GPort
             vSemaphoreDelete(done);
             if (sent != static_cast<int>(wire.size()))
             {
-                return Result::Failure;
+                return interrupted(Result::Failure, false);
             }
-            return complete ? result : Result::Timeout;
+            return complete ? result : interrupted(Result::Timeout, true);
         }
 
         Result sync(uint32_t timeoutMs)
@@ -179,7 +188,7 @@ namespace SIM7080GPort
             while (uint32_t left = remaining(start, timeoutMs))
             {
                 Response response("AT", nullptr, 0);
-                Result result = exchange("AT\r", response, std::min<uint32_t>(left, 500));
+                Result result = exchange("AT", response, std::min<uint32_t>(left, 500));
                 if (result != Result::Timeout)
                 {
                     synchronized = result == Result::Ok;
@@ -359,31 +368,14 @@ namespace SIM7080GPort
         uint32_t start = nowMs();
         Result result;
         {
-            Response response(request, out, size, smsBody != nullptr, list);
-            result = exchange(std::string(request) + '\r', response, timeoutMs);
+            Response response(request, out, size, smsBody ? Phase::SmsPrompt : Phase::Command, list);
+            result = exchange(request, response, timeoutMs);
         }
-        // Late replies cannot safely be associated with a new command. A
-        // timed-out transaction requires closing and re-probing the terminal.
-        if (result == Result::Timeout) synchronized = false;
-        if (!smsBody)
+        if (smsBody && result == Result::Ok)
         {
-            return result;
+            Response submission(request, out, size, Phase::SmsBody);
+            result = exchange(smsBody, submission, remaining(start, timeoutMs));
         }
-        uint32_t left = remaining(start, timeoutMs);
-        if (result == Result::Timeout || (result == Result::Ok && !left))
-        {
-            uint8_t cancel = 0x1B;
-            terminal->send(&cancel, 1, 0);
-            synchronized = false;
-            return Result::Timeout;
-        }
-        if (result != Result::Ok)
-        {
-            return result;
-        }
-        Response submission(request, out, size);
-        result = exchange(std::string(smsBody) + '\x1A', submission, left);
-        if (result == Result::Timeout) synchronized = false;
         return result;
     }
 
@@ -426,8 +418,8 @@ namespace SIM7080GPort
             return Result::Timeout;
         }
         Response dial("ATD*99#", nullptr, 0);
-        result = exchange("ATD*99#\r", dial, remainingMs);
-        if (result == Result::Ok || result == Result::Timeout) synchronized = false;
+        result = exchange("ATD*99#", dial, remainingMs);
+        if (result == Result::Ok) synchronized = false;
         if (result != Result::Ok || !modem->set_mode(esp_modem::modem_mode::RESUME_DATA_MODE))
         {
             releasePpp();

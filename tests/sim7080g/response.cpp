@@ -38,6 +38,7 @@
 #include "Wings/SIM7080G/Response.h"
 
 using PowerFeather::Result;
+using PowerFeather::Wings::SIM7080GPort::Phase;
 using PowerFeather::Wings::SIM7080GPort::Response;
 using PowerFeather::Wings::SIM7080GPort::SmsList;
 
@@ -85,18 +86,22 @@ static void fragmentedLines()
 static void smsPrompt()
 {
     char out[16];
-    Response prompt("AT+CMGS=10", out, sizeof(out), true);
+    Response prompt("AT+CMGS=10", out, sizeof(out), Phase::SmsPrompt);
+    assert(!strcmp(prompt.terminator(), "\r"));
+    assert(prompt.needsEscape(false) && prompt.needsEscape(true));
     bytewise(prompt, "AT+CMGS=10\r\n+CMTI: \"SM\",2\r\n>", Result::Ok);
     assert(out[0] == '\0');
 
     // The prompt's space can arrive after the transaction changes phase.
-    Response submitted("AT+CMGS=10", out, sizeof(out));
+    Response submitted("AT+CMGS=10", out, sizeof(out), Phase::SmsBody);
+    assert(!strcmp(submitted.terminator(), "\x1a"));
+    assert(submitted.needsEscape(false) && !submitted.needsEscape(true));
     bytewise(submitted, " \r\n+CMGS: 7\r\n\r\nOK\r", Result::Ok);
     assert(strcmp(out, "+CMGS: 7") == 0);
 
-    Response rejected("AT+CMGS=10", out, sizeof(out), true);
+    Response rejected("AT+CMGS=10", out, sizeof(out), Phase::SmsPrompt);
     bytewise(rejected, "\r\n+CMS ERROR: 302\r", Result::Failure);
-    Response noPrompt("AT+CMGS=10", out, sizeof(out), true);
+    Response noPrompt("AT+CMGS=10", out, sizeof(out), Phase::SmsPrompt);
     assert(feed(noPrompt, "OK\r\n") == Result::Failure);
 }
 
@@ -137,7 +142,8 @@ static void mailbox()
 {
     uint16_t indices[4] = {0, 0, 0, 123};
     SmsList slots = {indices, 3, 0, false};
-    Response list("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    Response list("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
+    assert(!list.needsEscape(false) && !list.needsEscape(true));
     bytewise(list, "AT+CMGL=0,1\r\n+CMGL: 3,0,,19\r\n", Result::NotReady);
     // The complete mailbox is much larger than both the output and line buffers.
     for (int index = 4; index <= 35; ++index)
@@ -154,14 +160,14 @@ static void mailbox()
     assert(slots.count == 3 && slots.more);
 
     slots = {indices, 3, 0, false};
-    Response empty("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    Response empty("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     assert(feed(empty, "+CMTI: \"SM\",3\r\nOK\r\n") == Result::Ok);
     assert(slots.count == 0 && !slots.more);
-    Response aborted("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    Response aborted("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     assert(feed(aborted, "+CMGL: 3,0,,19\r\n+CMS ERROR: 500\r\n") == Result::Failure);
-    Response invalid("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    Response invalid("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     bytewise(invalid, "+CMGL: 65536,0,,19\r\nOK\r", Result::Failure);
-    Response wrongState("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    Response wrongState("AT+CMGL=0,1", nullptr, 0, Phase::Command, &slots);
     bytewise(wrongState, "+CMGL: 2,1,,19\r\nOK\r", Result::Failure);
 }
 

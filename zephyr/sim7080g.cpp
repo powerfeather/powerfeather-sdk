@@ -262,28 +262,39 @@ namespace SIM7080GPort
 
     // The SMS prompt has no line delimiter and the body ends with Ctrl-Z.
     // Handle both phases on DLCI 3, leaving Zephyr's control and PPP pipes alone.
-    static Result exchange(const char *text, const char *end, Response &reply, k_timepoint_t deadline)
+    static Result exchange(const char *text, Response &reply, k_timepoint_t deadline)
     {
+        // A transport error can leave a partial line or late reply in the
+        // pipe. Only a final modem response permits reuse of the channel.
+        auto interrupted = [&reply](Result result, bool terminatorSent) {
+            if (reply.needsEscape(terminatorSent) && ready())
+            {
+                const uint8_t escape = 0x1b;
+                modem_pipe_transmit(channel, &escape, 1);
+            }
+            channel = nullptr;
+            return result;
+        };
         Result rc = send(text, deadline);
         if (rc == Result::Ok)
         {
-            rc = send(end, deadline);
+            rc = send(reply.terminator(), deadline);
         }
         if (rc != Result::Ok)
         {
-            return rc;
+            return interrupted(rc, false);
         }
         while (!sys_timepoint_expired(deadline))
         {
             if (!ready())
             {
-                return Result::NotReady;
+                return interrupted(Result::NotReady, true);
             }
             uint8_t data[128];
             int n = modem_pipe_receive(channel, data, sizeof(data));
             if (n < 0)
             {
-                return Result::Failure;
+                return interrupted(Result::Failure, true);
             }
             if (n == 0)
             {
@@ -296,7 +307,7 @@ namespace SIM7080GPort
                 return rc;
             }
         }
-        return Result::Timeout;
+        return interrupted(Result::Timeout, true);
     }
 
     Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
@@ -329,24 +340,13 @@ namespace SIM7080GPort
         }
         Result rc;
         {
-            Response reply(request, out, size, smsBody != nullptr, list);
-            rc = exchange(request, "\r", reply, deadline);
+            Response reply(request, out, size, smsBody ? Phase::SmsPrompt : Phase::Command, list);
+            rc = exchange(request, reply, deadline);
         }
-        if (smsBody && rc == Result::Timeout)
+        if (smsBody && rc == Result::Ok)
         {
-            // Cancel a possible late SMS prompt without submitting anything.
-            const uint8_t escape = 0x1b;
-            modem_pipe_transmit(channel, &escape, 1);
-        }
-        else if (smsBody && rc == Result::Ok)
-        {
-            Response finalReply(request, out, size);
-            rc = exchange(smsBody, "\x1a", finalReply, deadline);
-        }
-        if (rc == Result::Timeout)
-        {
-            // Never let a late status complete the next transaction.
-            channel = nullptr;
+            Response finalReply(request, out, size, Phase::SmsBody);
+            rc = exchange(smsBody, finalReply, deadline);
         }
         return rc;
     }

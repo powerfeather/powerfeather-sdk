@@ -148,8 +148,11 @@ guest memory. Both sockets stay inside the emulator. The firmware never
 starts Wi-Fi. No host network listener or real carrier is required.
 
 ESP-IDF and Arduino also exercise a host restart with a retained command
-session, disabled header translators and a second data connection. Zephyr
-uses separate CMUX control, PPP and SDK channels. The model covers only the
-commands and link options needed by these scenarios. It cannot establish
-analog timing, current consumption, RF performance, actual network grants,
-real message delivery or physical wake from deep sleep.
+session, disabled header translators and a second data connection. The
+ESP-IDF test interrupts an SMS body after six bytes. The runner checks
+that the host sends ESC, then submits exactly one complete message
+after reattaching. Zephyr uses separate CMUX control, PPP and SDK channels.
+The model covers only the commands and link options needed by these
+scenarios. It cannot establish analog timing, current consumption, RF
+performance, actual network grants, real message delivery or physical
+wake from deep sleep.

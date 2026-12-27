@@ -177,6 +177,15 @@ static void exerciseWing()
     EXPECT(modem.readSms(indices[0], sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
     CHECK(modem.readSms(indices[1], sender, sizeof(sender), text, sizeof(text)));
     EXPECT(!strcmp(sender, "+123") && !strcmp(text, "日本"));
+#ifndef ARDUINO
+    // The IDF fixture interrupts this write before Ctrl-Z reaches the modem.
+    EXPECT(modem.sendSms("42", "€") == Result::Failure);
+    EXPECT(modem.getModel(model, sizeof(model)) == Result::InvalidState);
+    EXPECT(modem.shutdown() == Result::InvalidState);
+    CHECK(modem.deinit());
+    CHECK(modem.init());
+    esp_rom_printf("PASS interrupted SMS\n");
+#endif
     CHECK(modem.sendSms("42", "€"));
     CHECK(modem.deleteSms(indices[1]));
     CHECK(modem.listUnreadSms(indices, 2, count, more));

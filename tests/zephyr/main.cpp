@@ -64,6 +64,8 @@ static atomic_t multiplexed;
 static atomic_t simReady, allowConnect, dials, contexts, polls, unexpected, terminations;
 static atomic_t delayShutdown, confirmShutdown, shutdowns, latchClocks;
 static atomic_t failSuspend, ignoreProbe;
+static atomic_t interruptSms, ignorePrompt, ignoreReceipt, submissions, cancellations;
+static constexpr char smsPdu[] = "0001000281240000029B32";
 static const device *const gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 static bool dataMode;
 
@@ -74,6 +76,26 @@ extern "C" int __wrap_pm_device_runtime_put(const device *dev)
     if (dev == DEVICE_DT_GET(DT_NODELABEL(wing)) && atomic_cas(&failSuspend, 1, 0))
         return -EIO;
     return __real_pm_device_runtime_put(dev);
+}
+
+// A partial write followed by a transport error leaves the modem in the
+// SMS editor. Pass the prefix through the actual pipe so the peer sees it.
+extern "C" int __real_modem_pipe_transmit_chain(modem_pipe *, const modem_pipe_data_fragment *, size_t);
+extern "C" int __wrap_modem_pipe_transmit_chain(modem_pipe *pipe,
+                                               const modem_pipe_data_fragment *frags, size_t count)
+{
+    constexpr size_t prefix = 6;
+    if (count == 1 && frags->size == sizeof(smsPdu) - 1 &&
+        !memcmp(frags->data, smsPdu, frags->size) && atomic_cas(&interruptSms, 1, 2))
+    {
+        auto fragment = *frags;
+        fragment.size = prefix;
+        return __real_modem_pipe_transmit_chain(pipe, &fragment, 1);
+    }
+    if (count == 1 && frags->size == sizeof(smsPdu) - 1 - prefix &&
+        !memcmp(frags->data, smsPdu + prefix, frags->size) && atomic_cas(&interruptSms, 2, 0))
+        return -EIO;
+    return __real_modem_pipe_transmit_chain(pipe, frags, count);
 }
 
 struct Channel
@@ -234,8 +256,12 @@ static const char *reply(size_t index, const char *line)
         if (!strcmp(line, "AT+CMGF=0")) return "OK\r\n";
         if (!strcmp(line, "AT+CPIN?")) return "+CPIN: READY\r\nOK\r\n";
         if (!strcmp(line, "AT+CEREG?")) return "+CEREG: 1,1\r\nOK\r\n";
-        if (!strcmp(line, "AT+CMGS=10")) return "\r\n> ";
-        if (!strcmp(line, "0001000281240000029B32")) return "\r\n+CMGS: 7\r\nOK\r\n";
+        if (!strcmp(line, "AT+CMGS=10")) return atomic_get(&ignorePrompt) ? nullptr : "\r\n> ";
+        if (!strcmp(line, smsPdu))
+        {
+            atomic_inc(&submissions);
+            return atomic_get(&ignoreReceipt) ? nullptr : "\r\n+CMGS: 7\r\nOK\r\n";
+        }
     }
     atomic_inc(&unexpected);
     return "ERROR\r\n";
@@ -251,6 +277,12 @@ static void feed(size_t index, const uint8_t *data, int count)
     Channel &ch = channels[index];
     for (int i = 0; i < count; ++i)
     {
+        if (index == 3 && data[i] == 0x1b)
+        {
+            atomic_inc(&cancellations);
+            ch.used = 0;
+            continue;
+        }
         if (data[i] != '\r' && data[i] != 0x1a)
         {
             if (ch.used < sizeof(ch.line) - 1) ch.line[ch.used++] = data[i];
@@ -391,6 +423,8 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_equal(modem.getRegistration(registration), Result::Ok);
     zassert_equal(registration, SIM7080G::Registration::Home);
     zassert_equal(modem.sendSms("42", "€"), Result::Ok);
+    zassert_equal(atomic_get(&submissions), 1);
+    zassert_equal(atomic_get(&cancellations), 0);
     zassert_equal(modem.connect("test.apn", 2000), Result::Timeout);
     // The modem can complete a dial even after the local chat was cancelled.
     const uint8_t late[] = "CONNECT\r\n";
@@ -441,6 +475,31 @@ ZTEST(wing, test_wing_lifecycle)
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 0);
     zassert_equal(atomic_get(&latchClocks), 0);
+
+    // When submission is interrupted, an AT command could become SMS text.
+    // Cancel before Ctrl-Z and require a fresh session even after cancellation.
+    atomic_t *faults[] = {&interruptSms, &ignorePrompt, &ignoreReceipt};
+    for (auto *fault : faults)
+    {
+        atomic_clear(&cancellations);
+        atomic_clear(&submissions);
+        start_peer();
+        zassert_equal(modem.init(), Result::Ok);
+        atomic_set(fault, 1);
+        const Result expected = fault == &interruptSms ? Result::Failure : Result::Timeout;
+        zassert_equal(modem.sendSms("42", "€"), expected);
+        if (fault == &interruptSms) zassert_equal(atomic_get(fault), 0);
+        atomic_clear(fault);
+        k_msleep(100);
+        // Only the case with a lost receipt reached Ctrl-Z. Retrying it
+        // could create a duplicate.
+        zassert_equal(atomic_get(&cancellations), fault == &ignoreReceipt ? 0 : 1);
+        zassert_equal(atomic_get(&submissions), fault == &ignoreReceipt ? 1 : 0);
+        zassert_equal(modem.getModel(out, sizeof(out)), Result::NotReady);
+        zassert_equal(modem.shutdown(), Result::NotReady);
+        zassert_equal(modem.deinit(), Result::Ok);
+        stop_peer();
+    }
 
     // After a failed PM put, retry the outstanding release on the next init.
     start_peer();

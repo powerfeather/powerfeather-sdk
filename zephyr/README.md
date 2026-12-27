@@ -123,9 +123,11 @@ build="$sdk/.dev/tmp/zephyr_sim7080g/wing"
 
 The [native test](../tests/zephyr/main.cpp) uses emulated GPIO and UART,
 a second Zephyr CMUX instance and a small PPP peer. It checks diagnostics
-without a SIM, SMS submission, a late dial result, a new session with PPP
-IPv4, clean hangup, UART silence with DTR high, PM failure and retry, and
-several unconfirmed shutdowns. Expected timeouts are part of the test.
+without a SIM, a late dial result, a new session with PPP IPv4, clean
+hangup, UART silence with DTR high, PM failure and retry, and several
+unconfirmed shutdowns. SMS tests cover success, a partial write, a lost
+prompt and a lost acknowledgment after submission. Expected timeouts
+are part of the test.
 Look for `PROJECT EXECUTION SUCCESSFUL`. The
 [ESP32-S3 suite](../tests/sim7080g/README.md) separately boots a Zephyr
 image in esp-emu with the same virtual Wing as ESP-IDF and Arduino.

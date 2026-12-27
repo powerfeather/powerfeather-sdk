@@ -67,17 +67,30 @@ namespace SIM7080GPort
         return true;
     }
 
+    enum class Phase { Command, SmsPrompt, SmsBody };
+
     // Each feed supplies new bytes. A response may span any number of reads.
     class Response
     {
     public:
-        Response(const char *request, char *out, size_t size, bool prompt = false, SmsList *list = nullptr)
-            : _request(request), _out(out), _size(size), _prompt(prompt), _list(list)
+        Response(const char *request, char *out, size_t size, Phase phase = Phase::Command,
+                 SmsList *list = nullptr)
+            : _request(request), _out(out), _size(size), _phase(phase), _list(list)
         {
             if (_out && _size)
             {
                 _out[0] = '\0';
             }
+        }
+
+        bool inSmsEditor() const { return _phase == Phase::SmsBody; }
+        const char *terminator() const { return inSmsEditor() ? "\x1a" : "\r"; }
+
+        // The modem can still be in the SMS editor after an interrupted
+        // request or partial body. Once Ctrl-Z is sent, submission is final.
+        bool needsEscape(bool terminatorSent) const
+        {
+            return _phase == Phase::SmsPrompt || (inSmsEditor() && !terminatorSent);
         }
 
         Result feed(const uint8_t *data, size_t length)
@@ -90,7 +103,7 @@ namespace SIM7080GPort
                     if (c == '\r' || c == '\n') _discard = false;
                     continue;
                 }
-                if (_prompt && !_length && !_overflow && c == '>')
+                if (_phase == Phase::SmsPrompt && !_length && !_overflow && c == '>')
                 {
                     return Result::Ok; // The SMS prompt has no line terminator.
                 }
@@ -161,7 +174,7 @@ namespace SIM7080GPort
                 {
                     return Result::NotReady; // Wait for the actual power-down indication.
                 }
-                return !_prompt && !_overflow && !dial ? Result::Ok : Result::Failure;
+                return _phase != Phase::SmsPrompt && !_overflow && !dial ? Result::Ok : Result::Failure;
             }
             if (is("CONNECT") || starts("CONNECT "))
             {
@@ -186,7 +199,7 @@ namespace SIM7080GPort
                 }
                 return Result::NotReady;
             }
-            if (_out && !_prompt && !_overflow)
+            if (_out && _phase != Phase::SmsPrompt && !_overflow)
             {
                 // The boot notification can coincide with a CPIN query.
                 // Only merge identical states. A conflict must fail closed.
@@ -211,7 +224,7 @@ namespace SIM7080GPort
         const char *_request;
         char *_out;
         size_t _size;
-        bool _prompt;
+        Phase _phase;
         SmsList *_list;
         bool _overflow = false;
         bool _discard = false;

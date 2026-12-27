@@ -156,7 +156,7 @@ namespace SIM7080GPort
         if (!strcmp(request, "AT+CPOWD=1") && f.powerDown) f.status = false;
         if (list)
         {
-            Response response(request, nullptr, 0, false, list);
+            Response response(request, nullptr, 0, Phase::Command, list);
             std::string lines = std::string(reply.text) + "\r\nOK\r\n";
             return response.feed(reinterpret_cast<const uint8_t *>(lines.data()), lines.size());
         }

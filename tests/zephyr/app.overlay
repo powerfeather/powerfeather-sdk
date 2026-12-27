@@ -1,0 +1,21 @@
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+    wing_uart: uart-emul {
+        compatible = "zephyr,uart-emul";
+        status = "okay";
+        current-speed = <115200>;
+        rx-fifo-size = <4096>;
+        tx-fifo-size = <4096>;
+
+        wing: modem {
+            compatible = "powerfeather,sim7080g-wing";
+            zephyr,pm-device-runtime-auto;
+            key-gpios = <&gpio0 18 GPIO_ACTIVE_HIGH>;
+            clock-gpios = <&gpio0 19 GPIO_ACTIVE_HIGH>;
+            dtr-gpios = <&gpio0 3 GPIO_ACTIVE_HIGH>;
+            status-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+            ring-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+        };
+    };
+};

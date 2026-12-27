@@ -1,0 +1,6 @@
+name: powerfeather-sdk
+build:
+  cmake: zephyr
+  kconfig: zephyr/Kconfig
+  settings:
+    dts_root: zephyr

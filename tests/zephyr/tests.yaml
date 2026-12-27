@@ -1,0 +1,6 @@
+tests:
+  powerfeather.sim7080g:
+    tags:
+      - modem
+    platform_allow:
+      - native_sim/native/64

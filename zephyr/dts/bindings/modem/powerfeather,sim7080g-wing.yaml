@@ -1,0 +1,44 @@
+description: |
+  PowerFeather SIM7080G Wing. The SDK owns PWRKEY and the boost latch
+  together. GPIOs describe physical levels. Use GPIO_ACTIVE_HIGH for
+  all signals, including the active-low RI input. Enable
+  zephyr,pm-device-runtime-auto to defer UART traffic until open.
+
+compatible: "powerfeather,sim7080g-wing"
+
+include:
+  - name: zephyr,cellular-modem-device.yaml
+    property-blocklist:
+      - mdm-power-gpios
+      - mdm-reset-gpios
+      - mdm-wake-gpios
+      - mdm-dtr-gpios
+      - mdm-status-gpios
+      - mdm-ring-gpios
+      - cmux-enable-runtime-power-save
+      - cmux-close-pipe-on-power-save
+      - cmux-no-powersave-handshake
+      - zephyr,use-default-pdp-ctx
+      - zephyr,use-default-apn
+
+properties:
+  key-gpios:
+    type: phandle-array
+    required: true
+    description: D10, PWRKEY and latch data.
+  clock-gpios:
+    type: phandle-array
+    required: true
+    description: D11, boost latch clock.
+  dtr-gpios:
+    type: phandle-array
+    required: true
+    description: A3, keep low for an awake modem.
+  status-gpios:
+    type: phandle-array
+    required: true
+    description: A4, translated STATUS indication.
+  ring-gpios:
+    type: phandle-array
+    required: true
+    description: A2, translated RI indication.

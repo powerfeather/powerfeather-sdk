@@ -1,0 +1,20 @@
+config POWERFEATHER_SIM7080G
+	bool "PowerFeather SIM7080G Wing"
+	depends on DT_HAS_POWERFEATHER_SIM7080G_WING_ENABLED
+	depends on CPP && STD_CPP_VERSION >= 201103
+	depends on NETWORKING && NET_IPV4 && NET_L2_PPP
+	depends on PM_DEVICE_RUNTIME
+	depends on MODEM_CELLULAR && MODEM_CELLULAR_ON_DEMAND_CONNECT
+	select MODEM_CMUX_DEFAULT_MTU_127
+	select MODEM_CHAT_COMMANDS_CONDITIONAL
+	help
+	  Use the C++ Wing API with a dedicated UART, a CMUX command channel
+	  and on-demand PPP. The application supplies an APN after probing
+	  the SIM. The UART must support 115200 baud, 8N1.
+
+configdefault MODEM_CELLULAR_APN
+	default "" if POWERFEATHER_SIM7080G
+
+# Allow a GNSS or SMS response to span several CMUX frames.
+configdefault MODEM_CELLULAR_USER_PIPE_BUFFER_SIZES
+	default 1024 if POWERFEATHER_SIM7080G

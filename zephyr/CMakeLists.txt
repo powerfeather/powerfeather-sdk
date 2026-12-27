@@ -1,0 +1,10 @@
+if(CONFIG_POWERFEATHER_SIM7080G)
+  zephyr_library()
+  zephyr_include_directories(../src)
+  zephyr_library_sources(
+    ../src/Wings/SIM7080G/SIM7080G.cpp
+    ../src/Wings/SIM7080G/Sms.cpp
+    sim7080g.cpp
+    cellular.c
+  )
+endif()

@@ -8,6 +8,13 @@ issues: "https://github.com/PowerFeather/powerfeather-sdk/issues"
 license: "PowerFeather 4-Clause License"
 files:
   exclude:
+    - ".dev/**"
+    - "**/build/**"
+    - "**/managed_components/**"
+    - "**/dependencies.lock"
+    - "**/sdkconfig"
+    - "**/sdkconfig.old"
+    - "extras/**"
     - "tests/**"
     - "zephyr/**"
 dependencies:

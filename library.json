@@ -24,7 +24,12 @@
     ],
     "headers": "PowerFeather.h",
     "export": {
-        "exclude": ["tests", "zephyr"]
+        "include": [
+            "src", "docs", "LICENSE", "README.md",
+            "library.json", "library.properties", "CMakeLists.txt", "Kconfig", "idf_component.yml",
+            "examples/*/*.ino", "examples/*/main", "examples/*/CMakeLists.txt",
+            "examples/*/sdkconfig.defaults"
+        ]
     },
     "examples": [
         {

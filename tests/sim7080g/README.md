@@ -22,7 +22,9 @@ mkdir -p "$work"
 
 The C++ tests need CMake and a C++11 compiler. They exercise the driver
 through a fake port, feed partial AT responses byte by byte and check SMS
-encoding and decoding. GCC and Clang builds disable exceptions and RTTI.
+encoding and decoding. The timer tests cover exact PSM requests and
+radio-specific eDRX encoding and readback. GCC and Clang builds disable
+exceptions and RTTI.
 
 ```sh
 cmake -S tests/sim7080g -B "$work/host" \
@@ -96,7 +98,7 @@ python3 tests/sim7080g/run.py arduino \
 Use a Zephyr 4.5.1 west workspace with `hal_espressif`, `hal_xtensa`,
 esptool and the Zephyr SDK ESP32-S3 Xtensa toolchain. The
 [test application](../zephyr/esp32s3) selects the Wing shield. Its
-ESP32-S3 base target supplies the simulated SoC and a transmit-only console.
+ESP32-S3 base target supplies the simulated SoC. Logs use USB Serial/JTAG.
 Use this target only for the emulator fixture.
 
 ```sh
@@ -131,15 +133,50 @@ test secure boot or validate a digest.
 | `miswired` | UART data goes to the wrong host pin. No second key pulse |
 | `searching` | Registration polling reaches its deadline. Command access remains available |
 | `late_connect` | CONNECT arrives 4.5 seconds after a dial with a shorter deadline. The abandoned session rejects further commands |
+| `dual` | Two commands on separate UARTs, two simultaneous PPP links, normal primary shutdown and continuing auxiliary traffic |
+| `dual_hung` | Second Wing stalls on shutdown. A separate task checks the busy lock and sends on the first Wing during the stall. The first link also works after the timeout |
 
-The trace uses host TX GPIO44 and RX GPIO42. [board.json](board.json) names
+The primary Wing uses host TX GPIO44 and RX GPIO42. [board.json](board.json) names
 the UART lines from the modem's perspective. The firmware reads the expected
 scenario on GPIO15, GPIO16, GPIO17 and GPIO21. Fault inputs in the part
 operate independently of those test jumpers. The runner checks PWRKEY width,
 latch data at each clock edge, dial count, the power-down indication, STATUS
 and the guard interval before releasing boost.
 
-The peer assigns the guest `192.0.2.2` and answers DNS for `echo.test` at
+### Two Wings
+
+The [shared firmware checks](../../extras/sim7080g/WingTest/TwoWings.h)
+run against two separate instances of the same WebAssembly part.
+Both share the virtual header 3V3 enable on GPIO4. Their identity,
+power state, UART and network are independent. The emulator routes
+external parts to UART0 and UART1, so dual cases move console output to
+USB Serial/JTAG. These pins describe an emulator fixture only.
+
+| Wing | MCU UART, TX, RX | Key, clock, DTR, STATUS, RI | APN | Local and peer IPv4 |
+|---|---|---|---|---|
+| Primary | 1, 44, 42 | 18, 45, 3, 2, 8 | `test.apn` | `192.0.2.2` and `192.0.2.1` |
+| Auxiliary | 0, 12, 13 | 5, 6, 7, 11, 14 | `aux.apn` | `198.51.100.2` and `198.51.100.1` |
+
+Both tests check that a second owner fails and that one UART can carry
+commands while the other's DTR is high. The guest binds UDP sockets to
+the two different interface indices. The runner checks each part's dial
+count, power signals and actual PPP traffic, including packets split
+across CMUX frames. It verifies the source and destination addresses,
+payload and timing relative to the other Wing's power-down request.
+The surviving interface must keep its original index without redialing.
+
+To run only those cases against the ESP-IDF image, use the same build
+and part paths as above.
+
+```sh
+python3 tests/sim7080g/run.py idf \
+  "$work/idf/merged.bin" "$part" "$work/idf_runs" \
+  --case dual --case dual_hung
+```
+
+### Network and coverage limits
+
+The primary peer assigns the guest `192.0.2.2` and answers DNS for `echo.test` at
 `192.0.2.1`. Its UDP echo service accepts binary payloads on port 7.
 The ESP-IDF fixture also runs a TLS client and server in the guest. The
 peer reflects TCP traffic on port 443 across the PPP link. The client checks

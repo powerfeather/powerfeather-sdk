@@ -15,13 +15,18 @@ Setup for supported platforms is documented on [docs.powerfeather.dev/sdk/setup]
 
 The [SIM7080G Wing guide](docs/sim7080g.md) covers power sequencing,
 cellular data over PPP, GNSS, SMS, UART sleep, PSM and eDRX. The C++ API
-is part of the same SDK. ESP-IDF applications opt in through menuconfig.
+is part of the same SDK. Each physical Wing has its own instance, UART,
+control pins and PPP interface. See [two Wings on one MCU](docs/sim7080g.md#two-wings-on-one-mcu)
+for custom wiring and interface selection.
+
+ESP-IDF applications opt in through menuconfig.
 Arduino-ESP32 uses the bundled modem stack. The full source checkout
 includes a [Zephyr module and shield](zephyr/README.md) that can be
 used independently of the Mainboard implementation.
 
 Wing support is experimental. The [virtual Wing tests](tests/sim7080g/README.md)
-exercise the firmware before physical board and carrier validation.
+exercise one or two modems on an emulated ESP32-S3. Physical board
+and carrier validation are still needed.
 
 ## V2 API Units
 

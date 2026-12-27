@@ -24,7 +24,8 @@ uses the ESP32-S3 PowerFeather header layout. The application needs a
 matching board definition and must free the listed pins. In particular,
 GPIO44 is UART1 TX and can conflict with UART0 RX. The
 [emulator console overlay](../tests/zephyr/esp32s3/app.overlay) shows how
-the fixture uses UART0 for output only. Keep the console off the Wing UART.
+the fixture moves console output to USB Serial/JTAG and assigns UART0
+to a second Wing. Keep the console off both modem UARTs.
 
 Set the following options in `prj.conf`. The empty static APN and on-demand
 PPP interface allow diagnostics before a SIM or network is available.
@@ -65,6 +66,46 @@ for a complete example. The devkit target used for emulation supplies an
 ESP32-S3 SoC model. Use a board definition matching your actual hardware
 for physical validation.
 
+## Multiple Wings
+
+Declare one `powerfeather,sim7080g-wing` modem per UART. The
+[second modem overlay](../tests/zephyr/esp32s3/app.overlay) supplies
+an independent pinctrl group and five GPIOs. Use `GPIO_ACTIVE_HIGH`
+for each property. The adapter reads physical levels and interprets RI
+as active low. Set `zephyr,pm-device-runtime-auto` on every modem.
+Avoid overlapping pins, including UART routes. The ESP32-S3 adapter
+checks Wing pinctrl masks at claim time. Other SoCs rely on the board
+definition for UART pin isolation.
+
+The standard constructor selects the `powerfeather-wing` alias supplied
+by the shield or, without an alias, the sole enabled Wing. When there
+are several nodes, choose each explicitly or set the alias for the
+default. These declarations use the shield and the test overlay.
+
+```cpp
+#include <Wings/SIM7080G.h>
+#include <zephyr/device.h>
+
+using PowerFeather::Wings::SIM7080G;
+using Supply = SIM7080G::Supply;
+
+SIM7080G primary{Supply::Boost};
+SIM7080G secondary{{DEVICE_DT_GET(DT_NODELABEL(aux_wing))}, Supply::Boost};
+```
+
+Budget IPv4 interfaces for every active Wing and any other networks.
+For example, with two PPP links and sockets bound by interface name,
+include these settings in `prj.conf`.
+
+```conf
+CONFIG_NET_IF_MAX_IPV4_COUNT=2
+CONFIG_NET_INTERFACE_NAME=y
+```
+
+Use `getInterfaceIndex` in data mode with `net_if_get_by_index` and
+`net_if_get_name` to bind the intended socket. The [shared test](../extras/sim7080g/WingTest/TwoWings.h)
+exercises both links while one shutdown stalls.
+
 ## Driver contract
 
 * Run blocking calls from an application thread. Keep the system and
@@ -78,17 +119,18 @@ for physical validation.
   An external manager raising the interface can trigger a dial once an
   APN is configured. The SDK checks for an acquired IPv4 address on this
   interface. Zephyr can redial while the interface is administratively up.
-* Use a single APN of up to 31 bytes per host boot. Zephyr caches it across
-  `disconnect()` and `deinit()`. A later `init()` can reapply that APN
-  before the next SIM check. Changing it can return `Result::InvalidState`.
+* Use a single APN of up to 31 bytes per Wing per host boot. Zephyr
+  caches it across `disconnect()` and `detach()`. A later session can
+  reapply that APN before the next SIM check. Changing it can return
+  `Result::InvalidState`.
 * A timed-out AT transaction or an abandoned dial blocks further commands
   until the application detaches and probes again. A late CONNECT can
   still place the remote data channel in PPP mode. An MCU reset can also
   leave the modem in CMUX where a raw AT probe cannot reach it. The SDK
   never automatically pulses PWRKEY to recover.
-* `sleep()` waits for the cellular control channel to go idle before
+* `allowUartSleep()` waits for the cellular control channel to go idle before
   allowing UART sleep. It pauses Zephyr registration queries until the
-  next successful dial. `wake()` lowers DTR and verifies the AT channel.
+  next successful dial. `wakeUart()` lowers DTR and verifies the AT channel.
   Detaching while asleep temporarily lowers DTR for CMUX teardown.
 * Explicit shutdown leaves CMUX, checks for a raw AT response and sends
   a single `AT+CPOWD=1` only inside a five-second dispatch window. The
@@ -96,11 +138,13 @@ for physical validation.
   OK or a low STATUS cannot authorize clearing the boost latch.
 * PPP teardown and device suspension have separate timeouts. Cleanup can
   extend a blocking call. A failed runtime PM release is reported. The
-  next initialization retries pending cleanup before touching power pins.
+  next session retries pending cleanup before touching power pins.
 
 The module uses the Zephyr 4.5.1 cellular driver's workqueue state to
-check for a quiet command channel and join the UART close. Review those
-fields when moving to another Zephyr release. The interrupt-driven backend
+check for a quiet command channel and join the UART close. It also
+filters the driver's PPP events by interface. Otherwise a PPP shutdown
+on one modem can trigger a redial on another. Review these driver
+internals when moving to another Zephyr release. The interrupt-driven backend
 is the tested configuration. With the 4.5.1 native UART emulator, the
 optional asynchronous backend can stall waiting for release of the queued
 second receive buffer at the first UART close.

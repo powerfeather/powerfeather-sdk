@@ -87,6 +87,8 @@ impl Device for Wing {
         );
         if was_running && !self.power.running {
             self.reset_modem();
+        } else if !was_running && self.power.running {
+            self.modem.booting = true;
         }
     }
 

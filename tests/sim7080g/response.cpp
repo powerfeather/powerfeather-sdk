@@ -59,10 +59,15 @@ static void fragmentedLines()
 {
     char out[64];
     Response model("AT+CGMM", out, sizeof(out));
-    bytewise(model, "RDY\r\nAT+CGMM\r\r\nSMS Ready\rCall Ready\nPB DONE\r\n"
+    bytewise(model, "RDY\r\nAT+CGMM\r\r\n+CFUN: 1\r\n+CPIN: READY\r\n"
+                    "SMS Ready\rCall Ready\nPB DONE\r\nDST: 0\r\n+CTZV: \"+08\"\r\n"
                     "+CMTI: \"SM\",9\r\nSIM7080G\n+CREG: 2\r+CGREG: 2\n+CEREG: 1\r\nOK\r",
              Result::Ok);
     assert(strcmp(out, "SIM7080G") == 0);
+
+    Response sim("AT+CPIN?", out, sizeof(out));
+    bytewise(sim, "+CPIN: READY\r\n+CPIN: READY\r\nOK\r", Result::Ok);
+    assert(strcmp(out, "+CPIN: READY") == 0);
 
     // The registration query parser needs the requested prefix, including
     // notifications with the same prefix that precede the solicited response.

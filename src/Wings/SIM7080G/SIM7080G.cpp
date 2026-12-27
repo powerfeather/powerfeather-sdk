@@ -161,7 +161,8 @@ namespace Wings
             if (!strcmp(s, "READY")) state = SIM7080G::SimState::Ready;
             else if (!strcmp(s, "SIM PIN")) state = SIM7080G::SimState::PinRequired;
             else if (!strcmp(s, "SIM PUK")) state = SIM7080G::SimState::PukRequired;
-            else if (!strncmp(s, "PH-", 3) || !strcmp(s, "SIM PIN2") || !strcmp(s, "SIM PUK2"))
+            else if (!strcmp(s, "PH_SIM PIN") || !strcmp(s, "PH_SIM PUK") || !strcmp(s, "PH_NET PIN") ||
+                     !strncmp(s, "PH-", 3) || !strcmp(s, "SIM PIN2") || !strcmp(s, "SIM PUK2"))
                 state = SIM7080G::SimState::Locked;
             else return Result::Failure;
             return Result::Ok;
@@ -306,7 +307,7 @@ namespace Wings
         Lock lock;
         if (!lock.held) return Result::LockFailed;
         if (!canCommand()) return Result::InvalidState;
-        return simState(state, 3000);
+        return simState(state, 5000);
     }
 
     Result SIM7080G::getRegistration(Registration &state)
@@ -339,7 +340,7 @@ namespace Wings
         if (!canCommand()) return Result::InvalidState;
         uint32_t start = Port::nowMs();
         SimState sim;
-        Result rc = simState(sim, timeoutMs < 3000 ? timeoutMs : 3000);
+        Result rc = simState(sim, timeoutMs < 5000 ? timeoutMs : 5000);
         if (rc != Result::Ok) return rc;
         if (sim != SimState::Ready) return Result::NotReady;
         while (uint32_t left = remaining(start, timeoutMs))
@@ -422,7 +423,7 @@ namespace Wings
         if (!*header) return Result::NotReady;
         const char *s = after(header, "+CMGL:");
         unsigned value;
-        if (!parseNumber(s, value) || !value || !(s = after(s, ",")) || !after(s, "0,"))
+        if (!parseNumber(s, value) || !(s = after(s, ",")) || !after(s, "0,"))
             return Result::Failure;
         index = value;
         return Result::Ok;
@@ -431,7 +432,7 @@ namespace Wings
     Result SIM7080G::readSms(uint16_t index, char *sender, size_t senderCapacity,
                              char *text, size_t textCapacity)
     {
-        if (!index || !sender || !senderCapacity || !text || !textCapacity)
+        if (!sender || !senderCapacity || !text || !textCapacity)
             return Result::InvalidArg;
         Lock lock;
         if (!lock.held) return Result::LockFailed;
@@ -456,7 +457,6 @@ namespace Wings
 
     Result SIM7080G::deleteSms(uint16_t index)
     {
-        if (!index) return Result::InvalidArg;
         char request[24];
         snprintf(request, sizeof(request), "AT+CMGD=%u", static_cast<unsigned>(index));
         return query(request, nullptr, 0, 5000);

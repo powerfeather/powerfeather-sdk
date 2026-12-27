@@ -254,6 +254,14 @@ static void network()
                          ".start", "end-", "apn.-a", "12345678901234567890123456789012"};
     for (const char *apn : bad) assert(modem.connect(apn) == Result::InvalidArg);
     assert(modem.connect("my.apn", 0) == Result::InvalidArg);
+    SIM7080G::SimState sim;
+    for (const char *line : {"+CPIN: PH_SIM PIN", "+CPIN: PH_SIM PUK", "+CPIN: PH_NET PIN"})
+    {
+        f.expect("AT+CPIN?", line);
+        assert(modem.getSimState(sim) == Result::Ok && sim == SIM7080G::SimState::Locked);
+    }
+    f.expect("AT+CPIN?", "+CPIN: READY\n+CPIN: SIM PIN");
+    assert(modem.connect("my.apn") == Result::Failure && !f.dials);
     f.expect("AT+CPIN?", "+CPIN: SIM PIN");
     assert(modem.connect("my.apn") == Result::NotReady);
     f.expect("AT+CPIN?", "+CPIN: READY");
@@ -332,7 +340,16 @@ static void commands()
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGR=3,1", "+CMGR: 0,,18\n0004039121F30008622110000000000465E5672C");
     assert(modem.readSms(3, sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
-    assert(modem.deleteSms(0) == Result::InvalidArg);
+    uint16_t index = 42;
+    f.expect("AT+CMGF=0");
+    f.expect("AT+CMGL=0,1", "+CMGL: 0,0,,19");
+    assert(modem.getUnreadSmsIndex(index) == Result::Ok && index == 0);
+    f.expect("AT+CMGF=0");
+    f.expect("AT+CMGR=0,1", "+CMGR: 0,,19\n0004039121F30008622110000000000465E5672C");
+    assert(modem.readSms(index, sender, sizeof(sender), text, sizeof(text)) == Result::Ok);
+    assert(!strcmp(sender, "+123") && !strcmp(text, "日本"));
+    f.expect("AT+CMGD=0");
+    assert(modem.deleteSms(index) == Result::Ok);
     assert(modem.deinit() == Result::Ok);
     reset();
 }

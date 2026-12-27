@@ -146,7 +146,7 @@ static void exerciseWing()
 
     uint16_t index;
     CHECK(modem.getUnreadSmsIndex(index));
-    EXPECT(index == 3);
+    EXPECT(index == 0);
     char sender[22], text[321];
     CHECK(modem.readSms(index, sender, sizeof(sender), text, sizeof(text)));
     EXPECT(!strcmp(sender, "+123") && !strcmp(text, "日本"));

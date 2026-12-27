@@ -104,7 +104,9 @@ namespace SIM7080GPort
         bool unsolicited() const
         {
             return is("RDY") || is("SMS Ready") || is("Call Ready") || is("PB DONE") ||
-                   starts("+CMTI:") ||
+                   starts("+CMTI:") || starts("+CFUN:") || starts("DST:") ||
+                   starts("*PSUTTZ:") || starts("+CTZV:") ||
+                   (starts("+CPIN:") && strcmp(_request, "AT+CPIN?") != 0) ||
                    (starts("+CEREG:") && strcmp(_request, "AT+CEREG?") != 0) ||
                    (starts("+CREG:") && strcmp(_request, "AT+CREG?") != 0) ||
                    (starts("+CGREG:") && strcmp(_request, "AT+CGREG?") != 0);
@@ -143,6 +145,9 @@ namespace SIM7080GPort
 
             if (_out && !_prompt && !_overflow)
             {
+                // The boot notification can coincide with a CPIN query.
+                // Only merge identical states. A conflict must fail closed.
+                if (starts("+CPIN:") && _used && is(_out)) return Result::NotReady;
                 // AT+CMGL streams the whole mailbox. Capture only the first
                 // unread header, then drain the remaining records through OK.
                 if (!strcmp(_request, "AT+CMGL=0,1") && (_used || !starts("+CMGL:")))

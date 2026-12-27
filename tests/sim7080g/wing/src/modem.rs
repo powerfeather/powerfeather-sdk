@@ -17,6 +17,7 @@ pub struct Modem {
     pub hang_shutdown: bool,
     pub deny: bool,
     pub no_dial: bool,
+    pub booting: bool,
     echo_off: bool,
     registered: bool,
     apn: bool,
@@ -87,7 +88,16 @@ impl Modem {
                 self.echo_off = true;
                 OK
             }
-            "AT+CGMM" => "\r\nSIMCOM_SIM7080\r\n\r\nOK\r\n",
+            "AT+CGMM" => {
+                // Late boot indications can interleave with identification.
+                if std::mem::take(&mut self.booting) {
+                    self.tx.extend(b"\r\n+CFUN: 1\r\n");
+                    if !self.no_sim {
+                        self.tx.extend(b"+CPIN: READY\r\nSMS Ready\r\n");
+                    }
+                }
+                "\r\nSIMCOM_SIM7080\r\n\r\nOK\r\n"
+            }
             "AT+CGSN" => "\r\n359123456789012\r\n\r\nOK\r\n",
             "AT+CMUX=0,0,5,127" => {
                 self.cmux = Some(Cmux::default());
@@ -128,7 +138,7 @@ impl Modem {
             }
             "AT+CGNSINF" if self.gnss => {
                 if self.notify {
-                    self.tx.extend(b"\r\n+CMTI: \"SM\",3\r\n");
+                    self.tx.extend(b"\r\n+CMTI: \"SM\",0\r\n");
                     self.ring = self.ri;
                 }
                 "\r\n+CGNSINF: 1,1,20261201000000.000,35.681236,139.767125,9.500,1.20,0.00,1,,0.9,1.2,1.0,,12,8,,,41,,\r\n\r\nOK\r\n"
@@ -150,9 +160,9 @@ impl Modem {
                 "\r\n> "
             }
             "AT+CMGL=0,1" if self.pdu && self.deleted => OK,
-            "AT+CMGL=0,1" | "AT+CMGR=3,1" if self.pdu && !self.deleted => {
+            "AT+CMGL=0,1" | "AT+CMGR=0,1" if self.pdu && !self.deleted => {
                 let header = if line.starts_with("AT+CMGL") {
-                    "\r\n+CMGL: 3,0,,19\r\n"
+                    "\r\n+CMGL: 0,0,,19\r\n"
                 } else {
                     "\r\n+CMGR: 0,,19\r\n"
                 };
@@ -160,7 +170,7 @@ impl Modem {
                 self.tx.extend(DELIVER.as_bytes());
                 "\r\n\r\nOK\r\n"
             }
-            "AT+CMGD=3" if !self.deleted => {
+            "AT+CMGD=0" if !self.deleted => {
                 self.deleted = true;
                 OK
             }

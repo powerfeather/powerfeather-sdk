@@ -23,6 +23,8 @@ pub struct Modem {
     apn: bool,
     gnss: bool,
     fix: bool,
+    psm: bool,
+    edrx: bool,
     pdu: bool,
     submit: bool,
     deleted: bool,
@@ -178,8 +180,30 @@ impl Modem {
                 self.sleeping = line.ends_with('1');
                 OK
             }
-            "AT+CPSMS=1,,,\"01000111\",\"00100100\"" | "AT+CPSMS=0" => OK,
-            "AT+CEDRXS=1,4,\"0010\"" | "AT+CEDRXS=0,4" => OK,
+            "AT+CPSMS=1,,,\"01000111\",\"00100100\"" => {
+                self.psm = true;
+                OK
+            }
+            "AT+CPSMS=0" => {
+                self.psm = false;
+                OK
+            }
+            // The operator grants a shorter TAU and active time than requested.
+            "AT+CPSMRDP" if self.psm => "\r\n+CPSMRDP: 1,240,252000,120,144000,3600\r\n\r\nOK\r\n",
+            "AT+CPSMRDP" => "\r\n+CPSMRDP: 0,0,0,0,0,0\r\n\r\nOK\r\n",
+            "AT+CEDRXS=1,4,\"0010\"" => {
+                self.edrx = true;
+                OK
+            }
+            // This network declines NB-IoT eDRX even though the request is valid.
+            "AT+CEDRXS=1,5,\"1010\"" | "AT+CEDRXS=0" => {
+                self.edrx = false;
+                OK
+            }
+            "AT+CEDRXRDP" if self.edrx => {
+                "\r\n+CEDRXRDP: 4,\"0010\",\"0011\",\"0100\"\r\n\r\nOK\r\n"
+            }
+            "AT+CEDRXRDP" => "\r\n+CEDRXRDP: 0\r\n\r\nOK\r\n",
             "AT+CPOWD=1" if self.hang_shutdown => OK, // No shutdown indication.
             "AT+CPOWD=1" => {
                 self.shutdown = true;

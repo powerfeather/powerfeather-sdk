@@ -106,6 +106,7 @@ namespace SIM7080GPort
             return is("RDY") || is("SMS Ready") || is("Call Ready") || is("PB DONE") ||
                    starts("+CMTI:") || starts("+CFUN:") || starts("DST:") ||
                    starts("*PSUTTZ:") || starts("+CTZV:") ||
+                   starts("+CPSMSTATUS:") || starts("+CEDRXP:") ||
                    (starts("+CPIN:") && strcmp(_request, "AT+CPIN?") != 0) ||
                    (starts("+CEREG:") && strcmp(_request, "AT+CEREG?") != 0) ||
                    (starts("+CREG:") && strcmp(_request, "AT+CREG?") != 0) ||

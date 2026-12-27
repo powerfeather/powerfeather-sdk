@@ -303,6 +303,50 @@ static void network()
     reset();
 }
 
+static void lowPower()
+{
+    SIM7080G modem;
+    f.model();
+    assert(modem.init() == Result::Ok);
+    f.expect("AT+CPSMS=0", "", Result::Failure);
+    assert(modem.requestPsm("01000111", "00100100") == Result::Failure);
+    f.expect("AT+CPSMS=0");
+    f.expect("AT+CPSMS=1,,,\"01000111\",\"00100100\"");
+    assert(modem.requestPsm("01000111", "00100100") == Result::Ok);
+    SIM7080G::Psm psm;
+    f.expect("AT+CPSMRDP", "+CPSMRDP: 1,240,252000,0,0,3600");
+    assert(modem.getPsm(psm) == Result::Ok && psm.enabled && !psm.networkActiveSeconds);
+    assert(psm.requestedTauSeconds == 252000 && psm.networkTauSeconds == 3600);
+    for (const char *bad : {"+CPSMRDP: 2,1,2,3,4,5", "+CPSMRDP: 1,1,2,3,4",
+                            "+CPSMRDP: 1,1,2,3,4,5,6", "+CPSMRDP: 1,0,4294967296,0,0,0"})
+    {
+        f.expect("AT+CPSMRDP", bad);
+        assert(modem.getPsm(psm) == Result::Failure && psm.requestedTauSeconds == 252000);
+    }
+    f.expect("AT+CPSMRDP", "+CPSMRDP: 0");
+    assert(modem.getPsm(psm) == Result::Ok && !psm.enabled);
+    SIM7080G::Edrx edrx;
+    f.expect("AT+CEDRXRDP", "+CEDRXRDP: 0");
+    assert(modem.getEdrx(edrx) == Result::NotReady);
+    f.expect("AT+CEDRXRDP", "+CEDRXRDP: 5,\"0000\",\"0010\",\"0100\"");
+    assert(modem.getEdrx(edrx) == Result::Ok && edrx.radio == SIM7080G::Radio::NbIoT);
+    assert(!strcmp(edrx.requestedCycle, "0000") && !strcmp(edrx.networkCycle, "0010") &&
+           !strcmp(edrx.pagingWindow, "0100"));
+    for (const char *bad : {"+CEDRXRDP: 1", "+CEDRXRDP: 4,\"101\"", "+CEDRXRDP: 5,\"0112\"",
+                            "+CEDRXRDP: 4,\"0010\",", "+CEDRXRDP: 4,\"1000\"x"})
+    {
+        f.expect("AT+CEDRXRDP", bad);
+        assert(modem.getEdrx(edrx) == Result::Failure && !strcmp(edrx.networkCycle, "0010"));
+    }
+    f.expect("AT+CEDRXRDP", "+CEDRXRDP: 4,\"0011\"");
+    assert(modem.getEdrx(edrx) == Result::Ok && edrx.radio == SIM7080G::Radio::CatM);
+    assert(!edrx.networkCycle[0] && !edrx.pagingWindow[0]);
+    f.expect("AT+CEDRXS=0");
+    assert(modem.disableEdrx() == Result::Ok);
+    assert(modem.deinit() == Result::Ok);
+    reset();
+}
+
 static void commands()
 {
     SIM7080G modem;
@@ -370,5 +414,6 @@ int main()
 {
     power();
     network();
+    lowPower();
     commands();
 }

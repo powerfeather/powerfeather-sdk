@@ -3,7 +3,8 @@
 using namespace PowerFeather;
 using Wings::SIM7080G;
 
-// Requires a provisioned SIM with SMS service. Select the actual JP1 setting.
+// Requires a provisioned SIM with SMS service. This sketch disables the
+// modem's persistent PSM setting for RI wake. Select the actual JP1 setting.
 // Use ColdStart only if the modem is known off and safe to restart.
 constexpr auto startup = SIM7080G::Startup::Resume;
 constexpr auto supply = SIM7080G::Supply::Boost;
@@ -48,6 +49,7 @@ void setup()
   delay(1000);
   if (Board.init() != Result::Ok || Board.enable3V3(true) != Result::Ok ||
       modem.init(startup, supply) != Result::Ok ||
+      modem.disablePsm() != Result::Ok ||
       modem.enableSmsNotifications(true) != Result::Ok)
   {
     printf("Check the modem, SIM and header supply.\n");

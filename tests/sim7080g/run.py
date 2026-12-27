@@ -99,6 +99,9 @@ def check_trace(case, trace, zephyr):
         else:
             require(rx.count(b"NO CARRIER") == 2, "missing PPP hangup")
         require(b"AT+CMGS=10" in tx and b"AT+CGNSINF" in tx, "missing SMS or GNSS")
+        require(tx.find(b"AT+CPSMS=1") > tx.find(b"AT+CPSMS=0") >= 0, "missing PSM transition")
+        # Zephyr can send the trailing CR in a separate CMUX frame on DLCI 3.
+        require(tx.count(b"AT+CEDRXRDP") == 2, "missing eDRX network decisions")
         require(b"AT+SGPIO=" not in tx, "enabled antenna bias without permission")
 
 
@@ -125,7 +128,7 @@ def run(args, case):
     require(f"PASS {CASES[case]}" in lines, "guest missed the expected result")
     zephyr = args.framework == "zephyr"
     if case == "normal" and zephyr:
-        for marker in ["CMUX", "GNSS", "SMS", "PPP", "DNS and UDP", "sleep and wake"]:
+        for marker in ["CMUX", "GNSS", "SMS", "power settings", "PPP", "DNS and UDP", "sleep and wake"]:
             require(f"PASS {marker}" in lines, f"missing {marker} check")
     elif case == "normal":
         for marker in ["cold start", "retained start", "GNSS and RI", "SMS", "power settings",

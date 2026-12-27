@@ -69,6 +69,25 @@ namespace Wings
             float speedKph;
         };
 
+        struct Psm
+        {
+            bool enabled;
+            uint32_t requestedActiveSeconds;
+            uint32_t requestedTauSeconds;
+            uint32_t networkActiveSeconds; // Zero if the carrier did not grant PSM.
+            uint32_t networkExtendedTauSeconds;
+            uint32_t networkTauSeconds;
+        };
+
+        struct Edrx
+        {
+            Radio radio;
+            // Four-bit values, MSB first. Omitted optional fields are empty.
+            char requestedCycle[5];
+            char networkCycle[5];
+            char pagingWindow[5];
+        };
+
         SIM7080G() = default;
         ~SIM7080G();
         SIM7080G(const SIM7080G &) = delete;
@@ -124,12 +143,17 @@ namespace Wings
         /// Allow UART sleep using CSCLK and DTR. Wake before issuing more commands.
         Result sleep();
         Result wake();
-        /// Request PSM using 3GPP T3412 extended and T3324 octets, MSB first.
+        /// Request PSM using T3412 extended and T3324 octets, MSB first.
+        /// Disables PSM first to trigger negotiation. May leave it disabled on failure.
         Result requestPsm(const char *periodicTau, const char *activeTime);
+        /// Read the requested and network-assigned timers in seconds.
+        Result getPsm(Psm &parameters);
         Result disablePsm();
         /// Request an eDRX cycle using a four-bit 3GPP value, MSB first.
         Result requestEdrx(Radio radio, const char *cycle);
-        Result disableEdrx(Radio radio);
+        /// Returns NotReady when the modem reports no radio using eDRX.
+        Result getEdrx(Edrx &parameters);
+        Result disableEdrx();
 
     private:
         bool canCommand() const;

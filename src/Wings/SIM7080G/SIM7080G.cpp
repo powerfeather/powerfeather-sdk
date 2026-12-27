@@ -138,14 +138,16 @@ namespace Wings
             return s;
         }
 
-        bool parseNumber(const char *&s, unsigned &value)
+        bool parseNumber(const char *&s, unsigned &value, unsigned maximum = 65535)
         {
             if (!s || *s < '0' || *s > '9') return false;
             value = 0;
             do
             {
-                value = value * 10 + (*s++ - '0');
-                if (value > 65535) return false;
+                unsigned digit = *s++ - '0';
+                if (value > maximum / 10 || (value == maximum / 10 && digit > maximum % 10))
+                    return false;
+                value = value * 10 + digit;
             } while (*s >= '0' && *s <= '9');
             while (*s == ' ') ++s;
             return true;
@@ -526,9 +528,34 @@ namespace Wings
     Result SIM7080G::requestPsm(const char *periodicTau, const char *activeTime)
     {
         if (!bits(periodicTau, 8) || !bits(activeTime, 8)) return Result::InvalidArg;
+        Lock lock;
+        if (!lock.held) return Result::LockFailed;
+        if (!canCommand()) return Result::InvalidState;
+        // SIMCom negotiates timers on the transition from disabled to enabled.
+        Result rc = Port::command("AT+CPSMS=0", nullptr, 0, 3000);
+        if (rc != Result::Ok) return rc;
         char request[40];
         snprintf(request, sizeof(request), "AT+CPSMS=1,,,\"%s\",\"%s\"", periodicTau, activeTime);
-        return query(request);
+        return Port::command(request, nullptr, 0, 3000);
+    }
+
+    Result SIM7080G::getPsm(Psm &parameters)
+    {
+        char reply[96];
+        Result rc = query("AT+CPSMRDP", reply, sizeof(reply));
+        if (rc != Result::Ok) return rc;
+        const char *s = after(reply, "+CPSMRDP:");
+        unsigned mode, seconds[5] = {};
+        if (!parseNumber(s, mode) || mode > 1) return Result::Failure;
+        if (mode || *s)
+        {
+            for (unsigned &value : seconds)
+                if (!(s = after(s, ",")) || !parseNumber(s, value, UINT32_MAX))
+                    return Result::Failure;
+            if (*s) return Result::Failure;
+        }
+        parameters = {mode != 0, seconds[0], seconds[1], seconds[2], seconds[3], seconds[4]};
+        return Result::Ok;
     }
 
     Result SIM7080G::disablePsm()
@@ -545,10 +572,39 @@ namespace Wings
         return query(request);
     }
 
-    Result SIM7080G::disableEdrx(Radio radio)
+    Result SIM7080G::getEdrx(Edrx &parameters)
     {
-        if (radio != Radio::CatM && radio != Radio::NbIoT) return Result::InvalidArg;
-        return query(radio == Radio::CatM ? "AT+CEDRXS=0,4" : "AT+CEDRXS=0,5");
+        char reply[64];
+        Result rc = query("AT+CEDRXRDP", reply, sizeof(reply));
+        if (rc != Result::Ok) return rc;
+        const char *s = after(reply, "+CEDRXRDP:");
+        unsigned radio;
+        if (!parseNumber(s, radio)) return Result::Failure;
+        if (!radio && !*s) return Result::NotReady;
+        if (radio != 4 && radio != 5) return Result::Failure;
+        Edrx result = {};
+        result.radio = radio == 4 ? Radio::CatM : Radio::NbIoT;
+        char *fields[] = {result.requestedCycle, result.networkCycle, result.pagingWindow};
+        for (char *field : fields)
+        {
+            if (!*s) break;
+            if (!(s = after(s, ",")) || *s++ != '"') return Result::Failure;
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                if (*s != '0' && *s != '1') return Result::Failure;
+                field[i] = *s++;
+            }
+            if (*s++ != '"') return Result::Failure;
+            while (*s == ' ') ++s;
+        }
+        if (*s) return Result::Failure;
+        parameters = result;
+        return Result::Ok;
+    }
+
+    Result SIM7080G::disableEdrx()
+    {
+        return query("AT+CEDRXS=0");
     }
 
     Result SIM7080G::enableGnss(bool enable)

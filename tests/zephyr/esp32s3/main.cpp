@@ -110,6 +110,20 @@ static int testWing()
     printk("PASS GNSS\n");
     CHECK(modem.sendSms("42", "€"));
     printk("PASS SMS\n");
+    SIM7080G::Psm psm;
+    CHECK(modem.requestPsm("01000111", "00100100"));
+    CHECK(modem.getPsm(psm));
+    if (!psm.enabled || psm.networkActiveSeconds != 120 || psm.networkExtendedTauSeconds != 144000)
+        return 1;
+    CHECK(modem.disablePsm());
+    SIM7080G::Edrx edrx;
+    CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, "0010"));
+    CHECK(modem.getEdrx(edrx));
+    if (strcmp(edrx.networkCycle, "0011")) return 1;
+    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, "1010"));
+    if (modem.getEdrx(edrx) != Result::NotReady) return 1;
+    CHECK(modem.disableEdrx());
+    printk("PASS power settings\n");
     CHECK(modem.connect("test.apn", 30000));
     bool up;
     CHECK(modem.isConnected(up));

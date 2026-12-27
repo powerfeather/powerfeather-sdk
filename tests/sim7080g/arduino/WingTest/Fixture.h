@@ -157,9 +157,20 @@ static void exerciseWing()
     esp_rom_printf("PASS SMS\n");
 
     CHECK(modem.requestPsm("01000111", "00100100"));
+    SIM7080G::Psm psm;
+    CHECK(modem.getPsm(psm));
+    EXPECT(psm.enabled && psm.requestedTauSeconds == 252000 && psm.requestedActiveSeconds == 240);
+    EXPECT(psm.networkActiveSeconds == 120 && psm.networkExtendedTauSeconds == 144000);
     CHECK(modem.disablePsm());
+    CHECK(modem.getPsm(psm));
+    EXPECT(!psm.enabled);
+    SIM7080G::Edrx edrx;
     CHECK(modem.requestEdrx(SIM7080G::Radio::CatM, "0010"));
-    CHECK(modem.disableEdrx(SIM7080G::Radio::CatM));
+    CHECK(modem.getEdrx(edrx));
+    EXPECT(!strcmp(edrx.requestedCycle, "0010") && !strcmp(edrx.networkCycle, "0011"));
+    CHECK(modem.requestEdrx(SIM7080G::Radio::NbIoT, "1010"));
+    EXPECT(modem.getEdrx(edrx) == Result::NotReady);
+    CHECK(modem.disableEdrx());
     CHECK(modem.sleep());
     EXPECT(modem.getSimState(sim) == Result::InvalidState);
     CHECK(modem.wake());

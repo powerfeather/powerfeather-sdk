@@ -20,6 +20,8 @@ struct Wing {
     power_down: Option<u64>,
     next_byte: u64,
     last_poll: u64,
+    jumpers: u64,
+    pending_jumpers: u64,
 }
 
 impl Wing {
@@ -43,16 +45,27 @@ impl Device for Wing {
     fn configure(&mut self, config: &PartConfig) {
         self.pins = config.clone();
         self.power.bypass = !config.pins.contains_key("CLK");
+        // Test inputs are separate from the Wing wiring. They tell the
+        // firmware what to assert without occupying the UART under test.
+        self.jumpers = config
+            .pins
+            .iter()
+            .filter(|(name, _)| name.starts_with("TEST_"))
+            .fold(0, |mask, (_, pin)| mask | (1u64 << pin));
+        self.pending_jumpers = self.jumpers;
         self.reset_modem();
     }
 
     fn claims(&self) -> Vec<Claim> {
         let p = &self.pins.pins;
-        let clk = p.get("CLK").map_or(0, |pin| 1u64 << pin);
+        let clk = p
+            .get("CLK")
+            .or_else(|| p.get("PROBE_CLK"))
+            .map_or(0, |pin| 1u64 << pin);
         vec![
             serial(Some(p["TX"]), Some(p["RX"])),
             watches((1 << p["PWRKEY"]) | clk | (1 << p["EN_3V3"]) | (1 << p["DTR"])),
-            drives((1 << p["STATUS"]) | (1 << p["RI"]) | (1 << p["CTS"])),
+            drives((1 << p["STATUS"]) | (1 << p["RI"]) | (1 << p["CTS"]) | self.jumpers),
         ]
     }
 
@@ -89,8 +102,14 @@ impl Device for Wing {
             self.power_down = self.power_down.map(|t| t.saturating_sub(self.last_poll));
             self.last_status = None;
             self.last_ri = None;
+            self.pending_jumpers = self.jumpers;
         }
         self.last_poll = now_ns;
+        if self.pending_jumpers != 0 {
+            let pin = self.pending_jumpers.trailing_zeros();
+            self.pending_jumpers &= !(1 << pin);
+            return Some(drive(pin, false, now_ns));
+        }
         if self.modem.shutdown && self.modem.tx.is_empty() {
             let at = self.power_down.get_or_insert(now_ns + 120_000_000);
             if now_ns >= *at {
@@ -113,9 +132,15 @@ impl Device for Wing {
         }
         if visible && !self.modem.tx.is_empty() && self.next_byte <= now_ns {
             // Pace short, fragmented UART responses at 115200 8N1.
-            let count = self.modem.tx.len().min(32);
+            let tx = &mut self.modem.tx;
+            let mut count = tx.len().min(32);
+            // A final status can cross a UART read boundary, even if the
+            // preceding PPP Terminate-Ack happened to fit in the same read.
+            if tx.make_contiguous().ends_with(b"NO CARRIER\r\n") {
+                count = count.min(tx.len() - 3);
+            }
             self.next_byte = now_ns + count as u64 * 86_806;
-            let bytes: Vec<_> = self.modem.tx.drain(..count).collect();
+            let bytes: Vec<_> = tx.drain(..count).collect();
             return Some(transmit(&bytes, now_ns));
         }
         None

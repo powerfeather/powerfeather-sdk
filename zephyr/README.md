@@ -167,8 +167,9 @@ build="$sdk/.dev/tmp/zephyr_sim7080g/wing"
 
 The [native test](../tests/zephyr/main.cpp) uses emulated GPIO and UART,
 a second Zephyr CMUX instance and a small PPP peer. It checks diagnostics
-without a SIM, a late dial result, a new session with PPP IPv4, clean
-hangup, UART silence with DTR high, PM failure and retry, and several
+without a SIM, a late dial result, a new session with PPP IPv4, command
+pipe loss with and without PPP, clean hangup, UART silence with DTR high,
+PM failure and retry, and several
 unconfirmed shutdowns. SMS tests cover success, a partial write, a lost
 prompt and a lost acknowledgment after submission. Expected timeouts
 are part of the test.

@@ -311,6 +311,33 @@ static void power()
     reset();
 }
 
+static void lostCommandChannel()
+{
+    for (bool sleeping : {false, true})
+    {
+        SIM7080G modem{Supply::Boost};
+        f.model();
+        assert(modem.attach() == Result::Ok);
+        if (sleeping)
+        {
+            f.expect("AT+CSCLK=1");
+            assert(modem.allowUartSleep() == Result::Ok);
+        }
+        f.ready = false; // The command pipe went away between calls.
+        SIM7080G::Status state;
+        assert(modem.getStatus(state) == Result::Ok);
+        assert(state.mode == Mode::RecoveryRequired && !state.hasIpv4);
+        assert(modem.wakeUart() == Result::InvalidState);
+        SIM7080G::SimState sim;
+        assert(modem.getSimState(sim) == Result::InvalidState);
+        SIM7080G::ShutdownReport report;
+        assert(modem.shutdown(&report) == Result::InvalidState);
+        assert(report.powerDown == PowerDown::NotAttempted && report.cleanup == Result::Ok);
+        assert(!f.keys && !f.clocks && f.status);
+        reset();
+    }
+}
+
 static void network()
 {
     SIM7080G modem{Supply::Boost};
@@ -369,6 +396,7 @@ static void network()
         assert(conflict.shutdown() == Result::InvalidState);
     }
     assert(!f.keys && !f.clocks && f.connected);
+    f.ready = false; // PPP does not require an available AT channel.
     assert(modem.getStatus(state) == Result::Ok && state.mode == Mode::Data && state.hasIpv4 && f.dials == 1);
     assert(modem.allowUartSleep() == Result::InvalidState);
     f.connected = false; // Carrier loss does not restore command mode.
@@ -377,6 +405,7 @@ static void network()
     f.ifIndex = 0;
     assert(modem.getInterfaceIndex(index) == Result::NotReady && index == 21);
     assert(modem.connect("my.apn") == Result::InvalidState);
+    f.ready = true;
     assert(modem.disconnect() == Result::Ok);
     f.expect("AT+CPIN?", "+CPIN: READY");
     f.expect("AT+CEREG?", "+CEREG: 0,1");
@@ -548,6 +577,7 @@ static void commands()
 int main()
 {
     power();
+    lostCommandChannel();
     network();
     lowPower();
     commands();

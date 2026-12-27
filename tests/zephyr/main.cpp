@@ -38,6 +38,7 @@
 #include <zephyr/drivers/gpio/gpio_emul.h>
 #include <zephyr/drivers/serial/uart_emul.h>
 #include <zephyr/modem/cmux.h>
+#include <zephyr/modem/pipelink.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/ppp.h>
 #include <zephyr/pm/device_runtime.h>
@@ -49,6 +50,7 @@
 extern "C"
 {
 #include <modem_backend_mock.h>
+MODEM_PIPELINK_DT_DECLARE(DT_NODELABEL(wing), wing_at);
 }
 
 using PowerFeather::Result;
@@ -474,6 +476,13 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_not_null(ip);
     const uint8_t expected[] = {192, 0, 2, 2};
     zassert_mem_equal(ip->s4_addr, expected, sizeof(expected));
+    // DLCI 3 availability and the IPv4 address on DLCI 2 are independent.
+    auto *at = MODEM_PIPELINK_DT_GET(DT_NODELABEL(wing), wing_at);
+    modem_pipelink_notify_disconnected(at);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_true(status.hasIpv4);
+    zassert_equal(status.mode, Mode::Data);
+    modem_pipelink_notify_connected(at);
     Result disconnected = modem.disconnect();
     zassert_equal(disconnected, Result::Ok, "rc=%d terminations=%ld unexpected=%ld",
                   static_cast<int>(disconnected), (long)atomic_get(&terminations),
@@ -486,6 +495,11 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_false(net_if_is_admin_up(ppp));
     zassert_equal(atomic_get(&dials), 2);
     zassert_equal(modem.getIdentity(identity), Result::Ok);
+    modem_pipelink_notify_disconnected(at);
+    zassert_equal(modem.getStatus(status), Result::Ok);
+    zassert_equal(status.mode, Mode::RecoveryRequired);
+    modem_pipelink_notify_connected(at);
+    zassert_equal(modem.getIdentity(identity), Result::InvalidState);
     zassert_equal(modem.detach(), Result::Ok);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 0);

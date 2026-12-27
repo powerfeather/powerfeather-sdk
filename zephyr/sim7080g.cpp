@@ -472,7 +472,7 @@ namespace SIM7080GPort
     bool connected(Context &ctx)
     {
         auto *iface = powerfeather_sim7080g_iface(ctx.modem);
-        if (!ready(ctx) || !net_if_is_up(iface))
+        if (!net_if_is_up(iface))
         {
             return false;
         }

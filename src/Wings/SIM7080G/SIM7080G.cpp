@@ -176,21 +176,30 @@ namespace Wings
     {
         SIM7080G &_wing;
 
+        // The command pipe can disappear between calls or during an exchange.
+        // In Data mode the PPP interface has its own availability check.
+        void checkChannel()
+        {
+            if ((_wing._mode == Mode::Command || _wing._mode == Mode::UartSleep) &&
+                !Io::ready(*_wing._context))
+                _wing._mode = Mode::RecoveryRequired;
+        }
+
     public:
         const bool held;
 
         explicit Lock(SIM7080G &wing) : _wing(wing),
-            held(!__atomic_exchange_n(&wing._busy, 1u, __ATOMIC_ACQUIRE)) {}
+            held(!__atomic_exchange_n(&wing._busy, 1u, __ATOMIC_ACQUIRE))
+        {
+            if (held) checkChannel();
+        }
 
         ~Lock()
         {
             if (!held) return;
-            if ((_wing._mode == Mode::Command || _wing._mode == Mode::UartSleep) &&
-                !Io::ready(*_wing._context))
-                _wing._mode = Mode::RecoveryRequired;
+            checkChannel();
             __atomic_store_n(&_wing._busy, 0u, __ATOMIC_RELEASE);
         }
-
     };
 
     SIM7080G::SIM7080G(Supply supply) : SIM7080G(Io::defaultPort(), supply) {}

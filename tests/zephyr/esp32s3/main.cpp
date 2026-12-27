@@ -9,6 +9,8 @@
 using PowerFeather::Result;
 using PowerFeather::Wings::SIM7080G;
 
+#include "../../../extras/sim7080g/WingTest/TwoWings.h"
+
 #define CHECK(expr) do { Result rc = (expr); if (rc != Result::Ok) { \
     printk("FAIL %d %s result %d\n", __LINE__, #expr, int(rc)); return 1; } } while (0)
 
@@ -35,7 +37,7 @@ static bool testUdp()
 }
 
 enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
-                Miswired, Searching, LateConnect };
+                Miswired, Searching, LateConnect, Dual, DualHung };
 
 static int testWing()
 {
@@ -72,6 +74,12 @@ static int testWing()
     CHECK(modem.getIdentity(identity));
     if (strcmp(identity.model, "SIMCOM_SIM7080")) return 1;
     printk("PASS CMUX\n");
+    if (scenario == Dual || scenario == DualHung)
+    {
+        if (!twoWings(modem, scenario == DualHung)) return 1;
+        printk("PASS two Wings\n");
+        return 0;
+    }
     if (scenario == Bypass)
     {
         CHECK(modem.shutdown());

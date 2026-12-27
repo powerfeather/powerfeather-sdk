@@ -2,6 +2,10 @@
 #include <PowerFeather.h>
 #include <driver/gpio.h>
 #include <esp_rom_sys.h>
+#include <esp_rom_uart.h>
+#include <esp_rom_caps.h>
+#include <esp_idf_version.h>
+#include <esp_log.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -13,6 +17,8 @@
 
 using PowerFeather::Result;
 using PowerFeather::Wings::SIM7080G;
+
+#include "TwoWings.h"
 
 #define EXPECT(expr) do { if (!(expr)) { \
     esp_rom_printf("FAIL %d %s\n", __LINE__, #expr); return; } } while (0)
@@ -44,7 +50,7 @@ static bool testUdp()
 }
 
 enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
-                Miswired, Searching, LateConnect };
+                Miswired, Searching, LateConnect, Dual, DualHung };
 
 static void exerciseWing()
 {
@@ -57,6 +63,19 @@ static void exerciseWing()
         EXPECT(gpio_set_direction(pin, GPIO_MODE_INPUT) == ESP_OK);
         EXPECT(gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY) == ESP_OK);
         if (!gpio_get_level(pin)) scenario |= 1 << i;
+    }
+    if (scenario == Dual || scenario == DualHung)
+    {
+        // esp-emu 1.6 routes serial parts to UART0 and UART1. Free UART0
+        // for the auxiliary Wing and keep console output off its command line.
+        esp_log_level_set("*", ESP_LOG_NONE);
+        esp_rom_install_uart_printf();
+        esp_rom_install_channel_putc(2, nullptr);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+        esp_rom_output_set_as_console(ESP_ROM_USB_SERIAL_DEVICE_NUM);
+#else
+        esp_rom_uart_set_as_console(ESP_ROM_USB_SERIAL_DEVICE_NUM);
+#endif
     }
     esp_rom_printf("Wing scenario %d\n", scenario);
     // The board fixture has a 3V3 switch but no charger or fuel gauge.
@@ -80,6 +99,12 @@ static void exerciseWing()
         CHECK(modem.getIdentity(identity));
         EXPECT(!strcmp(identity.model, "SIMCOM_SIM7080"));
         esp_rom_printf("PASS cold start\n");
+        if (scenario == Dual || scenario == DualHung)
+        {
+            EXPECT(twoWings(modem, scenario == DualHung));
+            esp_rom_printf("PASS two Wings\n");
+            return;
+        }
         if (scenario == Bypass)
         {
             CHECK(modem.shutdown());

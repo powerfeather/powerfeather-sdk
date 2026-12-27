@@ -1,4 +1,42 @@
-/* The test console needs TX only. Free GPIO44 for UART1 TX. */
-&uart0_default {
-    /delete-node/ group2;
+/* Leave both simulated UARTs available for external parts. */
+/ {
+    chosen {
+        zephyr,console = &usb_serial;
+        zephyr,shell-uart = &usb_serial;
+    };
+};
+
+&usb_serial {
+    status = "okay";
+};
+
+/* Second virtual Wing on independently routed pads of the same MCU. */
+&pinctrl {
+    aux_uart_default: aux_uart_default {
+        group1 {
+            pinmux = <UART0_TX_GPIO12>;
+            output-high;
+        };
+        group2 {
+            pinmux = <UART0_RX_GPIO13>;
+            bias-pull-up;
+        };
+    };
+};
+
+&uart0 {
+    status = "okay";
+    current-speed = <115200>;
+    pinctrl-0 = <&aux_uart_default>;
+    pinctrl-names = "default";
+
+    aux_wing: modem {
+        compatible = "powerfeather,sim7080g-wing";
+        zephyr,pm-device-runtime-auto;
+        key-gpios = <&gpio0 5 GPIO_ACTIVE_HIGH>;
+        clock-gpios = <&gpio0 6 GPIO_ACTIVE_HIGH>;
+        dtr-gpios = <&gpio0 7 GPIO_ACTIVE_HIGH>;
+        status-gpios = <&gpio0 11 GPIO_ACTIVE_HIGH>;
+        ring-gpios = <&gpio0 14 GPIO_ACTIVE_HIGH>;
+    };
 };

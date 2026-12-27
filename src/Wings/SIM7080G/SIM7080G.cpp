@@ -195,7 +195,10 @@ namespace Wings
 
     SIM7080G::~SIM7080G()
     {
-        deinit();
+        // Another instance can briefly hold the lock while checking ownership.
+        // Its rejected call must not leave a dangling owner after destruction.
+        while (__atomic_load_n(&owner, __ATOMIC_ACQUIRE) == this && deinit() == Result::LockFailed)
+            Port::delayMs(1);
     }
 
     Result SIM7080G::init(Startup startup, Supply supply)
@@ -225,7 +228,7 @@ namespace Wings
             Port::release();
             return rc;
         }
-        owner = this;
+        __atomic_store_n(&owner, this, __ATOMIC_RELEASE);
         _supply = supply;
         _data = _sleeping = false;
         return Result::Ok;
@@ -237,10 +240,10 @@ namespace Wings
         if (!lock.held) return Result::LockFailed;
         if (owner != this) return Result::InvalidState;
         Result rc = _data ? Port::disconnect(5000) : Result::Ok;
-        Port::close();
+        Result closed = Port::close();
         Port::release();
-        owner = nullptr;
-        return rc;
+        __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
+        return rc == Result::Ok ? closed : rc;
     }
 
     bool SIM7080G::canCommand() const
@@ -274,10 +277,10 @@ namespace Wings
             rc = Port::write(Pin::Key, false);
             if (rc == Result::Ok) rc = pulse(Pin::Clock, 1);
         }
-        Port::close();
+        Result closed = Port::close();
         Port::release();
-        owner = nullptr;
-        return rc;
+        __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
+        return rc == Result::Ok ? closed : rc;
     }
 
     Result SIM7080G::query(const char *request, char *out, size_t capacity, uint32_t timeoutMs)

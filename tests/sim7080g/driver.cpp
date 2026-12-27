@@ -62,6 +62,7 @@ namespace
         bool status = true, dtr = false, key = false, latch = false;
         bool powerDown = true, rejectClock = false, connected = false;
         Result sync = Result::Ok;
+        Result closeResult = Result::Ok;
         SIM7080G *reenter = nullptr;
 
         void expect(const char *request, const char *reply = "", Result rc = Result::Ok,
@@ -137,7 +138,7 @@ namespace SIM7080GPort
         return f.sync;
     }
 
-    void close() { ++f.closes; }
+    Result close() { ++f.closes; return f.closeResult; }
 
     Result command(const char *request, char *out, size_t size, uint32_t timeout, const char *body)
     {
@@ -248,6 +249,17 @@ static void power()
 static void network()
 {
     SIM7080G modem;
+    f.model();
+    assert(modem.init() == Result::Ok);
+    f.closeResult = Result::Failure;
+    assert(modem.deinit() == Result::Failure);
+    f.closeResult = Result::Ok;
+    {
+        SIM7080G second;
+        f.model();
+        assert(second.init() == Result::Ok);
+    }
+    assert(f.closes == 2 && !f.keys);
     f.model();
     assert(modem.init() == Result::Ok);
     const char *bad[] = {nullptr, "", "quote\"", "bad\rAT", "bad apn", "bad..label",

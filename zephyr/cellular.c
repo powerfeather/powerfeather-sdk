@@ -77,7 +77,7 @@ MODEM_CHAT_SCRIPT_DEFINE(poll_script, poll_commands, abort_matches,
  * Allow 5 s for CMUX teardown, leaving 24 s within the 30 s PM wait.
  */
 static K_MUTEX_DEFINE(off_lock);
-static enum { OFF_IDLE, OFF_REQUESTED, OFF_SENT, OFF_CONFIRMED } off_state;
+static enum { OFF_IDLE, OFF_REQUESTED, OFF_PROBING, OFF_READY, OFF_SENT, OFF_CONFIRMED } off_state;
 static k_timepoint_t dispatch_by;
 static const uint8_t power_down_request[] = "AT+CPOWD=1\r";
 
@@ -86,6 +86,33 @@ static const uint8_t power_down_request[] = "AT+CPOWD=1\r";
  * complete buffer when idle. Fit the entire command in either case.
  */
 BUILD_ASSERT(CONFIG_MODEM_CELLULAR_UART_BUFFER_SIZES >= 4 * (sizeof(power_down_request) - 1));
+
+/* CMUX can signal disconnect after exhausting its retries. Check for
+ * a plain AT reply before sending a power control on the raw UART.
+ */
+static bool probe_uart(void *user_data)
+{
+	struct modem_cellular_data *data = user_data;
+	bool probe = false;
+
+	k_mutex_lock(&off_lock, K_FOREVER);
+	if (off_state == OFF_REQUESTED && data->cmd_pipe == data->uart_pipe &&
+	    !sys_timepoint_expired(dispatch_by)) {
+		off_state = OFF_PROBING;
+		probe = true;
+	}
+	k_mutex_unlock(&off_lock);
+	return probe;
+}
+
+static void on_probe(struct modem_chat *chat, char **argv, uint16_t argc, void *user_data)
+{
+	k_mutex_lock(&off_lock, K_FOREVER);
+	if (argc == 1 && off_state == OFF_PROBING) {
+		off_state = OFF_READY;
+	}
+	k_mutex_unlock(&off_lock);
+}
 
 static bool send_shutdown_request(void *user_data)
 {
@@ -97,7 +124,7 @@ static bool send_shutdown_request(void *user_data)
 	 * The pipe write is nonblocking. Never queue or retry a short write.
 	 */
 	k_mutex_lock(&off_lock, K_FOREVER);
-	if (off_state == OFF_REQUESTED && data->cmd_pipe == data->uart_pipe &&
+	if (off_state == OFF_READY && data->cmd_pipe == data->uart_pipe &&
 	    !sys_timepoint_expired(dispatch_by)) {
 		const int len = sizeof(power_down_request) - 1;
 
@@ -117,8 +144,10 @@ static void on_power_down(struct modem_chat *chat, char **argv, uint16_t argc, v
 	k_mutex_unlock(&off_lock);
 }
 
+MODEM_CHAT_MATCH_DEFINE(probe_ok, "OK", "", on_probe);
 MODEM_CHAT_MATCH_DEFINE(power_down, "NORMAL POWER DOWN", "", on_power_down);
 MODEM_CHAT_SCRIPT_CMDS_DEFINE(shutdown_commands,
+	MODEM_CHAT_SCRIPT_CMD_RESP_COND("AT", probe_ok, probe_uart),
 	MODEM_CHAT_SCRIPT_CMD_RESP_COND("", power_down, send_shutdown_request));
 MODEM_CHAT_SCRIPT_DEFINE(shutdown_script, shutdown_commands, abort_matches,
 			 modem_cellular_chat_callback_handler, 24);
@@ -146,6 +175,19 @@ MODEM_CELLULAR_DEFINE_INSTANCE(0, &wing, NULL)
 struct net_if *powerfeather_sim7080g_iface(void)
 {
 	return modem_ppp_get_iface(&MODEM_CELLULAR_INST_NAME(ppp, 0));
+}
+
+/* Runtime suspend initiates UART close asynchronously. Join the pending
+ * close so an immediate resume cannot mistake a stale open event for RX.
+ */
+int powerfeather_sim7080g_finish_close(void)
+{
+	struct modem_cellular_data *data = &MODEM_CELLULAR_INST_NAME(data, 0);
+
+	if (pm_device_runtime_usage(DEVICE_DT_INST_GET(0)) != 0) {
+		return -EBUSY;
+	}
+	return data->uart_pipe ? modem_pipe_close(data->uart_pipe, K_SECONDS(1)) : 0;
 }
 
 void powerfeather_sim7080g_poll(bool enable)

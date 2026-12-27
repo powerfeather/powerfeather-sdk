@@ -49,6 +49,7 @@ extern "C"
     void powerfeather_sim7080g_poll(bool enable);
     bool powerfeather_sim7080g_parked(void);
     int powerfeather_sim7080g_shutdown(bool *confirmed);
+    int powerfeather_sim7080g_finish_close(void);
 }
 
 namespace PowerFeather
@@ -61,6 +62,7 @@ namespace SIM7080GPort
     static modem_pipelink *const link = MODEM_PIPELINK_DT_GET(WING, wing_at);
     static modem_pipe *channel;
     static bool resumed;
+    static bool closing;
     static bool dtrHigh;
 
     // Physical pin levels in Pin enum order. No logical inversion on RI.
@@ -78,6 +80,14 @@ namespace SIM7080GPort
         {
             return Result::NotReady;
         }
+        // A failed PM put retains the reference. Finish the old session
+        // before touching a power control or admitting another owner.
+        if (resumed || closing)
+        {
+            Result result = close();
+            if (result != Result::Ok) return result;
+        }
+        if (pm_device_runtime_usage(modem) != 0) return Result::InvalidState;
         for (size_t i = 0; i < ARRAY_SIZE(pins); ++i)
         {
             auto mode = i <= static_cast<size_t>(Pin::Dtr) ? GPIO_OUTPUT_LOW : GPIO_INPUT;
@@ -150,27 +160,38 @@ namespace SIM7080GPort
         return channel && modem_pipelink_is_connected(link);
     }
 
-    static void suspend()
+    static Result finishClose(int pmResult)
+    {
+        resumed = pmResult < 0;
+        if (resumed) return Result::Failure;
+        closing = powerfeather_sim7080g_finish_close() != 0;
+        return closing ? Result::Failure : Result::Ok;
+    }
+
+    static Result suspend()
     {
         if (resumed)
         {
             channel = nullptr;
-            // The cellular driver closes all DLCIs and returns the UART to AT mode.
-            resumed = pm_device_runtime_put(modem) < 0;
+            return finishClose(pm_device_runtime_put(modem));
         }
+        return closing ? finishClose(0) : Result::Ok;
     }
 
-    void close()
+    Result close()
     {
-        if (resumed)
+        if (!resumed) return suspend();
+        // Temporarily wake the UART for the CMUX disconnect handshake.
+        const bool sleeping = dtrHigh;
+        if (sleeping)
         {
-            // Temporarily wake the UART for the CMUX disconnect handshake.
-            const bool sleeping = dtrHigh;
-            if (sleeping && write(Pin::Dtr, false) == Result::Ok) delayMs(100);
-            disconnect(2000);
-            suspend();
-            if (sleeping) write(Pin::Dtr, true);
+            if (write(Pin::Dtr, false) != Result::Ok) return Result::Failure;
+            delayMs(100);
         }
+        Result result = disconnect(2000);
+        Result closed = suspend();
+        if (sleeping && write(Pin::Dtr, true) != Result::Ok) return Result::Failure;
+        return result == Result::Ok ? closed : result;
     }
 
     Result open(uint32_t timeoutMs)
@@ -293,8 +314,8 @@ namespace SIM7080GPort
             }
             bool confirmed;
             channel = nullptr;
-            resumed = powerfeather_sim7080g_shutdown(&confirmed) < 0;
-            if (resumed) return Result::Failure;
+            if (finishClose(powerfeather_sim7080g_shutdown(&confirmed)) != Result::Ok)
+                return Result::Failure;
             return confirmed ? Result::Ok : Result::Timeout;
         }
         auto deadline = sys_timepoint_calc(K_MSEC(timeoutMs));
@@ -359,6 +380,7 @@ namespace SIM7080GPort
         {
             if (sys_timepoint_expired(deadline))
             {
+                channel = nullptr;
                 return Result::Timeout;
             }
             delayMs(10);
@@ -401,6 +423,9 @@ namespace SIM7080GPort
             delayMs(20);
         }
         Result result = ready() ? Result::Timeout : Result::NotReady;
+        // Down cancels Zephyr's chat, but an outstanding ATD can still
+        // switch DLCI 2 to PPP. Require a new session before any reuse.
+        channel = nullptr;
         return disconnect(2000) == Result::Ok ? result : Result::Failure;
     }
 }

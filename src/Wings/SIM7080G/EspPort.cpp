@@ -92,6 +92,21 @@ namespace SIM7080GPort
         esp_netif_t *ppp = nullptr;
         bool synchronized = false;
 
+        // Arduino can also be built with a separately locked esp_modem.
+        // Its 2.1 headers added context_id alongside serialized UART callback
+        // replacement. Keep older bundles usable for Mainboard-only sketches.
+        template <typename Config>
+        constexpr auto supportsUartCallbacks(int) -> decltype(&Config::context_id, bool())
+        {
+            return true;
+        }
+
+        template <typename Config>
+        constexpr bool supportsUartCallbacks(...)
+        {
+            return false;
+        }
+
         class WingModule : public esp_modem::GenericModule
         {
         public:
@@ -217,6 +232,8 @@ namespace SIM7080GPort
 
     Result prepare()
     {
+        if (!supportsUartCallbacks<esp_modem_dce_config_t>(0) || uart_is_driver_installed(kUart))
+            return Result::InvalidState;
         // Load low levels before enabling the outputs. A rising clock edge
         // samples the key and could change an already latched boost supply.
         if (gpio_set_level(kKey, 0) != ESP_OK || gpio_set_level(kClock, 0) != ESP_OK ||
@@ -320,14 +337,12 @@ namespace SIM7080GPort
         return result;
     }
 
-    void close()
+    Result close()
     {
-        if (modem)
-        {
-            disconnect(1000);
-        }
+        Result result = modem ? disconnect(1000) : Result::Ok;
         terminal.reset();
         synchronized = false;
+        return result;
     }
 
     Result command(const char *request, char *out, size_t size, uint32_t timeoutMs, const char *smsBody)
@@ -403,8 +418,14 @@ namespace SIM7080GPort
 
         // Dial once within the caller's budget. RESUME_DATA_MODE starts PPP
         // on the established connection without sending another dial command.
+        uint32_t remainingMs = remaining(start, timeoutMs);
+        if (!remainingMs)
+        {
+            releasePpp(); // No dial was sent. The terminal is still in command mode.
+            return Result::Timeout;
+        }
         Response dial("ATD*99#", nullptr, 0);
-        result = exchange("ATD*99#\r", dial, remaining(start, timeoutMs));
+        result = exchange("ATD*99#\r", dial, remainingMs);
         if (result == Result::Ok || result == Result::Timeout) synchronized = false;
         if (result != Result::Ok || !modem->set_mode(esp_modem::modem_mode::RESUME_DATA_MODE))
         {

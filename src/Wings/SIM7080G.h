@@ -48,7 +48,8 @@ namespace Wings
      * The application owns the battery, header 3V3 and sleep policy. Keep the
      * header powered throughout initialization, communication and shutdown.
      * One instance can own the Wing at a time. Calls block in task context.
-     * Overlapping calls return LockFailed. Close sockets before disconnecting.
+     * Overlapping calls return LockFailed. Finish calls before destroying
+     * the instance. Close sockets before disconnecting.
      */
     class SIM7080G
     {
@@ -82,7 +83,7 @@ namespace Wings
          * cannot establish that. Select the actual JP1 configuration.
          */
         Result init(Startup startup = Startup::Resume, Supply supply = Supply::Boost);
-        /// Release the host interface. Leave the modem supply latched.
+        /// Detach without cutting power. A cleanup failure ends ownership too.
         Result deinit();
         /// Request a normal power-down. Clear the boost latch only after confirmation.
         Result shutdown();
@@ -95,6 +96,7 @@ namespace Wings
         Result getSignalQuality(uint8_t &rssi, uint8_t &ber);
 
         /// Connect IPv4 PPP using a carrier APN. Success requires an interface address.
+        /// After a dial timeout, detach and probe with Resume before reuse.
         Result connect(const char *apn, uint32_t timeoutMs = 90000);
         Result isConnected(bool &up);
         /// End PPP and regain command access. Platform cleanup has its own waits.

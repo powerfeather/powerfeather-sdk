@@ -40,6 +40,7 @@
 #include <zephyr/modem/cmux.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/ppp.h>
+#include <zephyr/pm/device_runtime.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/crc.h>
 #include <zephyr/ztest.h>
@@ -62,8 +63,18 @@ static atomic_t stopPeer;
 static atomic_t multiplexed;
 static atomic_t simReady, allowConnect, dials, contexts, polls, unexpected, terminations;
 static atomic_t delayShutdown, confirmShutdown, shutdowns, latchClocks;
+static atomic_t failSuspend, ignoreProbe;
 static const device *const gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
 static bool dataMode;
+
+// A failed suspend retains the caller's runtime PM reference.
+extern "C" int __real_pm_device_runtime_put(const device *dev);
+extern "C" int __wrap_pm_device_runtime_put(const device *dev)
+{
+    if (dev == DEVICE_DT_GET(DT_NODELABEL(wing)) && atomic_cas(&failSuspend, 1, 0))
+        return -EIO;
+    return __real_pm_device_runtime_put(dev);
+}
 
 struct Channel
 {
@@ -174,15 +185,18 @@ static void feedPpp(const uint8_t *data, int count)
     }
 }
 
+static void enter_mux();
+
 static const char *reply(size_t index, const char *line)
 {
     if (index == 0)
     {
+        if (!strcmp(line, "AT") && atomic_get(&ignoreProbe)) return nullptr;
         if (!strcmp(line, "AT") || !strcmp(line, "ATE0")) return "OK\r\n";
         if (!strcmp(line, "AT+CGSN")) return "359123456789012\r\nOK\r\n";
         if (!strcmp(line, "AT+CMUX=0,0,5,127"))
         {
-            atomic_set(&multiplexed, 1);
+            enter_mux();
             return nullptr;
         }
         if (!strcmp(line, "AT+CPOWD=1"))
@@ -298,8 +312,11 @@ static void cmux_event(modem_cmux *, modem_cmux_event event, void *)
     }
 }
 
-static void start_peer()
+static void enter_mux()
 {
+    // Start each session with fresh DLCI states, even on immediate reattach.
+    modem_cmux_release(&peer);
+    dataMode = false;
     static uint8_t rx[2048], tx[2048], cmux_rx[512], cmux_tx[512];
     modem_backend_mock_config wire = {rx, sizeof(rx), tx, sizeof(tx), 256};
     auto *pipe = modem_backend_mock_init(&bus, &wire);
@@ -314,10 +331,16 @@ static void start_peer()
     for (uint8_t i = 1; i < ARRAY_SIZE(channels); ++i)
     {
         Channel &ch = channels[i];
+        ch.used = 0;
         modem_cmux_dlci_config dlci = {i, ch.rx, sizeof(ch.rx)};
         ch.pipe = modem_cmux_dlci_init(&peer, &ch.dlci, &dlci);
     }
     zassert_ok(modem_cmux_attach(&peer, pipe));
+    atomic_set(&multiplexed, 1);
+}
+
+static void start_peer()
+{
     atomic_clear(&stopPeer);
     k_thread_create(&pump, pumpStack, K_THREAD_STACK_SIZEOF(pumpStack), run_peer,
                     nullptr, nullptr, nullptr, K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
@@ -369,19 +392,29 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_equal(registration, SIM7080G::Registration::Home);
     zassert_equal(modem.sendSms("42", "€"), Result::Ok);
     zassert_equal(modem.connect("test.apn", 2000), Result::Timeout);
-    zassert_equal(modem.sleep(), Result::Ok);
-    zassert_equal(gpio_emul_output_get(gpio, 3), 1);
-    k_msleep(3000);
-    zassert_equal(atomic_get(&polls), 0);
-    zassert_equal(modem.wake(), Result::Ok);
-    zassert_equal(gpio_emul_output_get(gpio, 3), 0);
+    // The modem can complete a dial even after the local chat was cancelled.
+    const uint8_t late[] = "CONNECT\r\n";
+    zassert_equal(modem_pipe_transmit(channels[2].pipe, late, sizeof(late) - 1), sizeof(late) - 1);
+    k_msleep(100);
+    zassert_equal(modem.sleep(), Result::NotReady);
+    zassert_equal(modem.connect("test.apn", 2000), Result::NotReady);
     zassert_equal(atomic_get(&contexts), 1);
     zassert_equal(atomic_get(&dials), 1);
     zassert_false(net_if_is_admin_up(ppp));
     bool up;
     zassert_equal(modem.isConnected(up), Result::Ok);
     zassert_false(up);
+    zassert_equal(modem.deinit(), Result::Ok);
+    stop_peer();
+    start_peer();
+    zassert_equal(modem.init(), Result::Ok);
     zassert_equal(modem.getModel(out, sizeof(out)), Result::Ok);
+    zassert_equal(modem.sleep(), Result::Ok);
+    zassert_equal(gpio_emul_output_get(gpio, 3), 1);
+    k_msleep(3000);
+    zassert_equal(atomic_get(&polls), 0);
+    zassert_equal(modem.wake(), Result::Ok);
+    zassert_equal(gpio_emul_output_get(gpio, 3), 0);
 
     atomic_set(&allowConnect, 1);
     zassert_equal(modem.connect("test.apn", 15000), Result::Ok);
@@ -404,6 +437,28 @@ ZTEST(wing, test_wing_lifecycle)
     zassert_false(net_if_is_admin_up(ppp));
     zassert_equal(atomic_get(&dials), 2);
     zassert_equal(modem.getModel(out, sizeof(out)), Result::Ok);
+    zassert_equal(modem.deinit(), Result::Ok);
+    stop_peer();
+    zassert_equal(atomic_get(&shutdowns), 0);
+    zassert_equal(atomic_get(&latchClocks), 0);
+
+    // After a failed PM put, retry the outstanding release on the next init.
+    start_peer();
+    zassert_equal(modem.init(), Result::Ok);
+    atomic_set(&failSuspend, 1);
+    zassert_equal(modem.deinit(), Result::Failure);
+    zassert_equal(pm_device_runtime_usage(DEVICE_DT_GET(DT_NODELABEL(wing))), 1);
+    zassert_equal(modem.init(), Result::Ok);
+    zassert_equal(modem.deinit(), Result::Ok);
+    zassert_equal(pm_device_runtime_usage(DEVICE_DT_GET(DT_NODELABEL(wing))), 0);
+    stop_peer();
+
+    // A local CMUX close event does not prove that the peer is in AT mode.
+    start_peer();
+    zassert_equal(modem.init(), Result::Ok);
+    atomic_set(&ignoreProbe, 1);
+    zassert_equal(modem.shutdown(), Result::Timeout);
+    atomic_clear(&ignoreProbe);
     zassert_equal(modem.deinit(), Result::Ok);
     stop_peer();
     zassert_equal(atomic_get(&shutdowns), 0);

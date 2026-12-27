@@ -85,7 +85,11 @@ static int testWing()
     {
         Result result = modem.connect("test.apn", 3000);
         if (result != (scenario == DialFailed ? Result::Timeout : Result::Failure)) return 1;
-        CHECK(modem.getModel(model, sizeof(model)));
+        if (scenario == DialFailed)
+        {
+            if (modem.getModel(model, sizeof(model)) != Result::NotReady) return 1;
+        }
+        else CHECK(modem.getModel(model, sizeof(model)));
         CHECK(modem.deinit());
         printk("PASS rejected connection\n");
         return 0;

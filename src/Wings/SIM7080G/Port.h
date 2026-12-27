@@ -57,7 +57,8 @@ namespace SIM7080GPort
 
     // Establish command access at 115200 8N1. Never dial or key the modem here.
     Result open(uint32_t timeoutMs);
-    void close();
+    // Detach even on error. Finish any deferred cleanup on the next prepare().
+    Result close();
 
     // Request excludes the trailing CR. Return only response lines (LF separated),
     // NUL terminated, with echo and final status removed. Fail on truncation.

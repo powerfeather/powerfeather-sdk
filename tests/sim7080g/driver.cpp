@@ -34,7 +34,7 @@
 
 // Deterministic power and protocol failures that are awkward to cause on a board.
 #include "Wings/SIM7080G.h"
-#include "Wings/SIM7080G/Port.h"
+#include "Wings/SIM7080G/Response.h"
 #include <assert.h>
 #include <string.h>
 #include <deque>
@@ -140,7 +140,8 @@ namespace SIM7080GPort
 
     Result close() { ++f.closes; return f.closeResult; }
 
-    Result command(const char *request, char *out, size_t size, uint32_t timeout, const char *body)
+    Result command(const char *request, char *out, size_t size, uint32_t timeout, const char *body,
+                   SmsList *list)
     {
         assert(!f.dtr && !f.connected && timeout && !f.replies.empty());
         if (f.reenter)
@@ -153,6 +154,12 @@ namespace SIM7080GPort
         assert(!strcmp(request, reply.request));
         assert((!body && !reply.body) || (body && reply.body && !strcmp(body, reply.body)));
         if (!strcmp(request, "AT+CPOWD=1") && f.powerDown) f.status = false;
+        if (list)
+        {
+            Response response(request, nullptr, 0, false, list);
+            std::string lines = std::string(reply.text) + "\r\nOK\r\n";
+            return response.feed(reinterpret_cast<const uint8_t *>(lines.data()), lines.size());
+        }
         if (out)
         {
             if (strlen(reply.text) >= size) return Result::Failure;
@@ -396,16 +403,25 @@ static void commands()
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGR=3,1", "+CMGR: 0,,18\n0004039121F30008622110000000000465E5672C");
     assert(modem.readSms(3, sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
-    uint16_t index = 42;
+    uint16_t indices[2] = {42, 42};
+    size_t count;
+    bool more;
+    assert(modem.listUnreadSms(nullptr, 1, count, more) == Result::InvalidArg);
+    assert(modem.listUnreadSms(indices, 0, count, more) == Result::InvalidArg);
     f.expect("AT+CMGF=0");
-    f.expect("AT+CMGL=0,1", "+CMGL: 0,0,,19");
-    assert(modem.getUnreadSmsIndex(index) == Result::Ok && index == 0);
+    f.expect("AT+CMGL=0,1", "+CMGL: 7,0,,19\n+CMGL: 0,0,,19");
+    assert(modem.listUnreadSms(indices, 2, count, more) == Result::Ok);
+    assert(indices[0] == 7 && indices[1] == 0 && count == 2 && !more);
+    uint16_t index = indices[1];
     f.expect("AT+CMGF=0");
     f.expect("AT+CMGR=0,1", "+CMGR: 0,,19\n0004039121F30008622110000000000465E5672C");
     assert(modem.readSms(index, sender, sizeof(sender), text, sizeof(text)) == Result::Ok);
     assert(!strcmp(sender, "+123") && !strcmp(text, "日本"));
     f.expect("AT+CMGD=0");
     assert(modem.deleteSms(index) == Result::Ok);
+    f.expect("AT+CMGF=0");
+    f.expect("AT+CMGL=0,1");
+    assert(modem.listUnreadSms(indices, 2, count, more) == Result::Ok && !count && !more);
     assert(modem.deinit() == Result::Ok);
     reset();
 }

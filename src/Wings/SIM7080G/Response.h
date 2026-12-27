@@ -43,12 +43,36 @@ namespace Wings
 {
 namespace SIM7080GPort
 {
+    inline const char *after(const char *s, const char *prefix)
+    {
+        size_t n = strlen(prefix);
+        if (strncmp(s, prefix, n)) return nullptr;
+        s += n;
+        while (*s == ' ') ++s;
+        return s;
+    }
+
+    inline bool parseNumber(const char *&s, unsigned &value, unsigned maximum = 65535)
+    {
+        if (!s || *s < '0' || *s > '9') return false;
+        value = 0;
+        do
+        {
+            unsigned digit = *s++ - '0';
+            if (value > maximum / 10 || (value == maximum / 10 && digit > maximum % 10))
+                return false;
+            value = value * 10 + digit;
+        } while (*s >= '0' && *s <= '9');
+        while (*s == ' ') ++s;
+        return true;
+    }
+
     // Each feed supplies new bytes. A response may span any number of reads.
     class Response
     {
     public:
-        Response(const char *request, char *out, size_t size, bool prompt = false)
-            : _request(request), _out(out), _size(size), _prompt(prompt)
+        Response(const char *request, char *out, size_t size, bool prompt = false, SmsList *list = nullptr)
+            : _request(request), _out(out), _size(size), _prompt(prompt), _list(list)
         {
             if (_out && _size)
             {
@@ -144,17 +168,29 @@ namespace SIM7080GPort
                 return dial && !_overflow ? Result::Ok : Result::Failure;
             }
 
+            if (_list && !_overflow)
+            {
+                // A mailbox can exceed the receive buffer. Ignore PDU bodies
+                // and keep draining through OK even when the caller's list fills.
+                const char *s = after(_line, "+CMGL:");
+                if (s)
+                {
+                    unsigned index, state;
+                    if (!parseNumber(s, index) || !(s = after(s, ",")) ||
+                        !parseNumber(s, state) || state != 0 || *s != ',')
+                        _overflow = true;
+                    else if (_list->count == _list->capacity)
+                        _list->more = true;
+                    else
+                        _list->indices[_list->count++] = index;
+                }
+                return Result::NotReady;
+            }
             if (_out && !_prompt && !_overflow)
             {
                 // The boot notification can coincide with a CPIN query.
                 // Only merge identical states. A conflict must fail closed.
                 if (starts("+CPIN:") && _used && is(_out)) return Result::NotReady;
-                // AT+CMGL streams the whole mailbox. Capture only the first
-                // unread header, then drain the remaining records through OK.
-                if (!strcmp(_request, "AT+CMGL=0,1") && (_used || !starts("+CMGL:")))
-                {
-                    return Result::NotReady;
-                }
                 size_t needed = _length + (_used ? 1 : 0);
                 if (needed >= _size - _used)
                 {
@@ -176,6 +212,7 @@ namespace SIM7080GPort
         char *_out;
         size_t _size;
         bool _prompt;
+        SmsList *_list;
         bool _overflow = false;
         bool _discard = false;
         size_t _used = 0;

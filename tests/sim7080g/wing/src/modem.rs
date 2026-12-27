@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 const OK: &str = "\r\nOK\r\n";
 const ERROR: &str = "\r\nERROR\r\n";
 const DELIVER: &str = "0004039121F30008622110000000000465E5672C";
+const BINARY: &str = "0004039121F30004622110000000000400010203";
 
 #[derive(Default)]
 pub struct Modem {
@@ -161,15 +162,26 @@ impl Modem {
                 self.submit = true;
                 "\r\n> "
             }
-            "AT+CMGL=0,1" if self.pdu && self.deleted => OK,
-            "AT+CMGL=0,1" | "AT+CMGR=0,1" if self.pdu && !self.deleted => {
-                let header = if line.starts_with("AT+CMGL") {
-                    "\r\n+CMGL: 0,0,,19\r\n"
+            "AT+CMGL=0,1" if self.pdu => {
+                // An unsupported binary record precedes a valid UCS-2 message.
+                self.tx.extend(b"\r\n+CMGL: 7,0,,19\r\n");
+                self.tx.extend(BINARY.as_bytes());
+                if !self.deleted {
+                    self.tx.extend(b"\r\n+CMGL: 0,0,,19\r\n");
+                    self.tx.extend(DELIVER.as_bytes());
+                }
+                "\r\n\r\nOK\r\n"
+            }
+            "AT+CMGR=0,1" | "AT+CMGR=7,1"
+                if self.pdu && (!self.deleted || line == "AT+CMGR=7,1") =>
+            {
+                self.tx.extend(b"\r\n+CMGR: 0,,19\r\n");
+                let pdu = if line == "AT+CMGR=7,1" {
+                    BINARY
                 } else {
-                    "\r\n+CMGR: 0,,19\r\n"
+                    DELIVER
                 };
-                self.tx.extend(header.as_bytes());
-                self.tx.extend(DELIVER.as_bytes());
+                self.tx.extend(pdu.as_bytes());
                 "\r\n\r\nOK\r\n"
             }
             "AT+CMGD=0" if !self.deleted => {

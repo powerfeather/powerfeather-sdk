@@ -144,15 +144,21 @@ static void exerciseWing()
     CHECK(modem.enableGnss(false));
     esp_rom_printf("PASS GNSS and RI\n");
 
-    uint16_t index;
-    CHECK(modem.getUnreadSmsIndex(index));
-    EXPECT(index == 0);
+    uint16_t indices[2];
+    size_t count;
+    bool more;
+    CHECK(modem.listUnreadSms(indices, 1, count, more));
+    EXPECT(count == 1 && indices[0] == 7 && more);
+    CHECK(modem.listUnreadSms(indices, 2, count, more));
+    EXPECT(count == 2 && indices[0] == 7 && indices[1] == 0 && !more);
     char sender[22], text[321];
-    CHECK(modem.readSms(index, sender, sizeof(sender), text, sizeof(text)));
+    EXPECT(modem.readSms(indices[0], sender, sizeof(sender), text, sizeof(text)) == Result::Failure);
+    CHECK(modem.readSms(indices[1], sender, sizeof(sender), text, sizeof(text)));
     EXPECT(!strcmp(sender, "+123") && !strcmp(text, "日本"));
     CHECK(modem.sendSms("42", "€"));
-    CHECK(modem.deleteSms(index));
-    EXPECT(modem.getUnreadSmsIndex(index) == Result::NotReady);
+    CHECK(modem.deleteSms(indices[1]));
+    CHECK(modem.listUnreadSms(indices, 2, count, more));
+    EXPECT(count == 1 && indices[0] == 7 && !more);
     CHECK(modem.enableSmsNotifications(false));
     esp_rom_printf("PASS SMS\n");
 

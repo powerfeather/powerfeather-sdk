@@ -345,7 +345,8 @@ namespace SIM7080GPort
         return result;
     }
 
-    Result command(const char *request, char *out, size_t size, uint32_t timeoutMs, const char *smsBody)
+    Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
+                   const char *smsBody, SmsList *list)
     {
         if (!terminal || modem || !synchronized)
         {
@@ -358,7 +359,7 @@ namespace SIM7080GPort
         uint32_t start = nowMs();
         Result result;
         {
-            Response response(request, out, size, smsBody != nullptr);
+            Response response(request, out, size, smsBody != nullptr, list);
             result = exchange(std::string(request) + '\r', response, timeoutMs);
         }
         // Late replies cannot safely be associated with a new command. A

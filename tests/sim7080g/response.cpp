@@ -39,6 +39,7 @@
 
 using PowerFeather::Result;
 using PowerFeather::Wings::SIM7080GPort::Response;
+using PowerFeather::Wings::SIM7080GPort::SmsList;
 
 static Result feed(Response &reply, const char *data)
 {
@@ -134,9 +135,9 @@ static void bounds()
 
 static void mailbox()
 {
-    const char first[] = "+CMGL: 3,0,,19";
-    char out[sizeof(first)];
-    Response list("AT+CMGL=0,1", out, sizeof(out));
+    uint16_t indices[4] = {0, 0, 0, 123};
+    SmsList slots = {indices, 3, 0, false};
+    Response list("AT+CMGL=0,1", nullptr, 0, false, &slots);
     bytewise(list, "AT+CMGL=0,1\r\n+CMGL: 3,0,,19\r\n", Result::NotReady);
     // The complete mailbox is much larger than both the output and line buffers.
     for (int index = 4; index <= 35; ++index)
@@ -149,15 +150,19 @@ static void mailbox()
         assert(feed(list, header) == Result::NotReady);
     }
     assert(feed(list, "0004039121F30008622110000000000465E5672C\r\nOK\r\n") == Result::Ok);
-    assert(strcmp(out, first) == 0);
+    assert(indices[0] == 3 && indices[1] == 4 && indices[2] == 5 && indices[3] == 123);
+    assert(slots.count == 3 && slots.more);
 
-    Response empty("AT+CMGL=0,1", out, sizeof(out));
+    slots = {indices, 3, 0, false};
+    Response empty("AT+CMGL=0,1", nullptr, 0, false, &slots);
     assert(feed(empty, "+CMTI: \"SM\",3\r\nOK\r\n") == Result::Ok);
-    assert(out[0] == '\0');
-    Response aborted("AT+CMGL=0,1", out, sizeof(out));
+    assert(slots.count == 0 && !slots.more);
+    Response aborted("AT+CMGL=0,1", nullptr, 0, false, &slots);
     assert(feed(aborted, "+CMGL: 3,0,,19\r\n+CMS ERROR: 500\r\n") == Result::Failure);
-    Response tooSmall("AT+CMGL=0,1", out, sizeof(out) - 1);
-    assert(feed(tooSmall, "+CMGL: 3,0,,19\r\nOK\r\n") == Result::Failure);
+    Response invalid("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    bytewise(invalid, "+CMGL: 65536,0,,19\r\nOK\r", Result::Failure);
+    Response wrongState("AT+CMGL=0,1", nullptr, 0, false, &slots);
+    bytewise(wrongState, "+CMGL: 2,1,,19\r\nOK\r", Result::Failure);
 }
 
 static void terminalStatus()

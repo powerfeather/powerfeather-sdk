@@ -60,12 +60,21 @@ namespace SIM7080GPort
     // Detach even on error. Finish any deferred cleanup on the next prepare().
     Result close();
 
+    struct SmsList
+    {
+        uint16_t *indices;
+        size_t capacity;
+        size_t count;
+        bool more;
+    };
+
     // Request excludes the trailing CR. Return only response lines (LF separated),
     // NUL terminated, with echo and final status removed. Fail on truncation.
     // A null output with size 0 discards data. A non-null SMS body requires
-    // waiting for the prompt and sending the text followed by Ctrl-Z.
+    // waiting for the prompt and sending the text followed by Ctrl-Z. A
+    // mailbox list collects only slot numbers from a streaming CMGL reply.
     Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
-                   const char *smsBody = nullptr);
+                   const char *smsBody = nullptr, SmsList *list = nullptr);
 
     // Success requires an IPv4 address on the modem interface itself.
     Result connect(const char *apn, uint32_t timeoutMs);

@@ -300,7 +300,7 @@ namespace SIM7080GPort
     }
 
     Result command(const char *request, char *out, size_t size, uint32_t timeoutMs,
-                   const char *smsBody)
+                   const char *smsBody, SmsList *list)
     {
         if (!ready())
         {
@@ -329,7 +329,7 @@ namespace SIM7080GPort
         }
         Result rc;
         {
-            Response reply(request, out, size, smsBody != nullptr);
+            Response reply(request, out, size, smsBody != nullptr, list);
             rc = exchange(request, "\r", reply, deadline);
         }
         if (smsBody && rc == Result::Timeout)

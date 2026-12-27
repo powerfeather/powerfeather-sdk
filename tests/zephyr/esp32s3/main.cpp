@@ -108,6 +108,14 @@ static int testWing()
     CHECK(modem.getFix(fix));
     CHECK(modem.enableGnss(false));
     printk("PASS GNSS\n");
+    uint16_t indices[2];
+    size_t count;
+    bool more;
+    CHECK(modem.listUnreadSms(indices, 2, count, more));
+    if (count != 2 || more || indices[0] != 7 || indices[1] != 0) return 1;
+    char sender[22], text[321];
+    CHECK(modem.readSms(indices[1], sender, sizeof(sender), text, sizeof(text)));
+    if (strcmp(sender, "+123") || strcmp(text, "日本")) return 1;
     CHECK(modem.sendSms("42", "€"));
     printk("PASS SMS\n");
     SIM7080G::Psm psm;

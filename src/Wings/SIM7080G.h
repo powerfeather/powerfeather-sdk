@@ -129,8 +129,9 @@ namespace Wings
 
         /// One numeric destination and one UTF-8 message. Success means modem acceptance.
         Result sendSms(const char *number, const char *text);
-        /// Find the first unread record without changing its status. Empty returns NotReady.
-        Result getUnreadSmsIndex(uint16_t &index);
+        /// List unread slots without marking messages read. Count is the number
+        /// written, including any slot zero. More indicates additional records.
+        Result listUnreadSms(uint16_t *indices, size_t capacity, size_t &count, bool &more);
         /// Read without marking or deleting. Allow 22 bytes for sender and 321 for text.
         Result readSms(uint16_t index, char *sender, size_t senderCapacity,
                        char *text, size_t textCapacity);

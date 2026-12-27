@@ -33,7 +33,7 @@
  */
 
 #include "Wings/SIM7080G.h"
-#include "Port.h"
+#include "Response.h"
 #include "Sms.h"
 
 #include <stdio.h>
@@ -45,6 +45,8 @@ namespace Wings
 {
     namespace Port = SIM7080GPort;
     using Port::Pin;
+    using Port::after;
+    using Port::parseNumber;
 
     namespace
     {
@@ -126,30 +128,6 @@ namespace Wings
                 if (!i || !apn[i + 1] || apn[i - 1] == '.' ||
                     (c == '.' && apn[i - 1] == '-')) return false;
             }
-            return true;
-        }
-
-        const char *after(const char *s, const char *prefix)
-        {
-            size_t n = strlen(prefix);
-            if (strncmp(s, prefix, n)) return nullptr;
-            s += n;
-            while (*s == ' ') ++s;
-            return s;
-        }
-
-        bool parseNumber(const char *&s, unsigned &value, unsigned maximum = 65535)
-        {
-            if (!s || *s < '0' || *s > '9') return false;
-            value = 0;
-            do
-            {
-                unsigned digit = *s++ - '0';
-                if (value > maximum / 10 || (value == maximum / 10 && digit > maximum % 10))
-                    return false;
-                value = value * 10 + digit;
-            } while (*s >= '0' && *s <= '9');
-            while (*s == ' ') ++s;
             return true;
         }
 
@@ -415,22 +393,19 @@ namespace Wings
                    ? Result::Ok : Result::Failure;
     }
 
-    Result SIM7080G::getUnreadSmsIndex(uint16_t &index)
+    Result SIM7080G::listUnreadSms(uint16_t *indices, size_t capacity, size_t &count, bool &more)
     {
+        if (!indices || !capacity) return Result::InvalidArg;
         Lock lock;
         if (!lock.held) return Result::LockFailed;
         if (!canCommand()) return Result::InvalidState;
         Result rc = selectPdu();
         if (rc != Result::Ok) return rc;
-        char header[128];
-        rc = Port::command("AT+CMGL=0,1", header, sizeof(header), 25000);
+        Port::SmsList list = {indices, capacity, 0, false};
+        rc = Port::command("AT+CMGL=0,1", nullptr, 0, 25000, nullptr, &list);
         if (rc != Result::Ok) return rc;
-        if (!*header) return Result::NotReady;
-        const char *s = after(header, "+CMGL:");
-        unsigned value;
-        if (!parseNumber(s, value) || !(s = after(s, ",")) || !after(s, "0,"))
-            return Result::Failure;
-        index = value;
+        count = list.count;
+        more = list.more;
         return Result::Ok;
     }
 

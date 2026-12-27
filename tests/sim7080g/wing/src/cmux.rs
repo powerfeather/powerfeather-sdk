@@ -130,7 +130,7 @@ impl Cmux {
                 continue;
             }
             let reply: &[u8] = match (channel, line.as_slice()) {
-                (1, b"AT+CGDCONT=1,\"IP\",\"test.apn\"") => {
+                (1, command) if command == modem.profile.context.as_bytes() => {
                     self.apn = true;
                     b"OK\r\n"
                 }
@@ -141,7 +141,7 @@ impl Cmux {
                     if modem.no_dial || modem.no_sim || modem.deny {
                         b"NO CARRIER\r\n"
                     } else {
-                        self.ppp = Some(Ppp::default());
+                        self.ppp = Some(Ppp::new(modem.profile));
                         modem.delay_reply = modem.late_connect;
                         b"CONNECT\r\n"
                     }
@@ -206,6 +206,19 @@ mod tests {
         ];
         expected.extend(b"\r\nOK\r\n");
         assert_eq!(modem.tx.make_contiguous(), expected);
+    }
+
+    #[test]
+    fn auxiliary_dial_requires_its_own_context() {
+        let mut cmux = Cmux::default();
+        let mut modem = Modem::default();
+        modem.profile = crate::AUXILIARY;
+        cmux.cellular(1, b"AT+CGDCONT=1,\"IP\",\"test.apn\"\r", &mut modem);
+        cmux.cellular(2, b"ATD*99***1#\r", &mut modem);
+        assert!(cmux.ppp.is_none());
+        cmux.cellular(1, b"AT+CGDCONT=1,\"IP\",\"aux.apn\"\r", &mut modem);
+        cmux.cellular(2, b"ATD*99***1#\r", &mut modem);
+        assert!(cmux.ppp.is_some());
     }
 
     #[test]

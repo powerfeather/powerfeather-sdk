@@ -9,6 +9,41 @@ mod ppp;
 use modem::Modem;
 use power::Power;
 
+// Each part keeps its identity and carrier across modem power cycles.
+#[derive(Clone, Copy)]
+struct Profile {
+    firmware: &'static str,
+    imei: &'static str,
+    context: &'static str,
+    client: [u8; 4],
+    peer: [u8; 4],
+    dns_question: &'static [u8],
+}
+
+const PRIMARY: Profile = Profile {
+    firmware: "\r\nRevision:1951B02SIM7080\r\n\r\nOK\r\n",
+    imei: "\r\n359123456789012\r\n\r\nOK\r\n",
+    context: "AT+CGDCONT=1,\"IP\",\"test.apn\"",
+    client: [192, 0, 2, 2],
+    peer: [192, 0, 2, 1],
+    dns_question: b"\x04echo\x04test\0\0\x01\0\x01",
+};
+
+const AUXILIARY: Profile = Profile {
+    firmware: "\r\nRevision:1951B02SIM7080-AUX\r\n\r\nOK\r\n",
+    imei: "\r\n867530912345673\r\n\r\nOK\r\n",
+    context: "AT+CGDCONT=1,\"IP\",\"aux.apn\"",
+    client: [198, 51, 100, 2],
+    peer: [198, 51, 100, 1],
+    dns_question: b"\x03aux\x04test\0\0\x01\0\x01",
+};
+
+impl Default for Profile {
+    fn default() -> Self {
+        PRIMARY
+    }
+}
+
 #[derive(Default)]
 struct Wing {
     pins: PartConfig,
@@ -30,6 +65,9 @@ impl Wing {
         // Optional fault jumpers have no electrical claims on the host.
         let p = &self.pins.pins;
         self.modem = Modem::default();
+        if p.contains_key("AUXILIARY") {
+            self.modem.profile = AUXILIARY;
+        }
         self.modem.no_sim = p.contains_key("NO_SIM");
         self.modem.hang_shutdown = p.contains_key("HANG_SHUTDOWN");
         self.modem.deny = p.contains_key("DENIED");

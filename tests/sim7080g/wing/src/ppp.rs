@@ -1,11 +1,11 @@
 //! In-memory PPP peer for DNS, UDP echo and the guest's HTTPS test.
 //! No packets leave the simulator.
 
+use crate::Profile;
+
 const LCP: u16 = 0xc021;
 const IPCP: u16 = 0x8021;
 const IPV4: u16 = 0x0021;
-const PEER: [u8; 4] = [192, 0, 2, 1];
-const CLIENT: [u8; 4] = [192, 0, 2, 2];
 
 const REQUEST: u8 = 1;
 const ACK: u8 = 2;
@@ -14,6 +14,7 @@ const REJECT: u8 = 4;
 
 #[derive(Default)]
 pub(crate) struct Ppp {
+    profile: Profile,
     frame: Vec<u8>,
     escaped: bool,
     discard: bool,
@@ -36,6 +37,13 @@ impl Negotiation {
 }
 
 impl Ppp {
+    pub(crate) fn new(profile: Profile) -> Self {
+        Self {
+            profile,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_up(&self) -> bool {
         self.lcp.open() && self.ipcp.open()
     }
@@ -79,7 +87,7 @@ impl Ppp {
         let data = &packet[2..];
         match protocol {
             IPV4 if self.is_up() => {
-                if let Some(reply) = ip_reply(data) {
+                if let Some(reply) = ip_reply(&self.profile, data) {
                     send(out, IPV4, &reply);
                 }
                 return;
@@ -99,7 +107,8 @@ impl Ppp {
             return;
         }
         let (code, id, options) = (data[0], data[1], &data[4..]);
-        let address = [3, 6, PEER[0], PEER[1], PEER[2], PEER[3]];
+        let [a, b, c, d] = self.profile.peer;
+        let address = [3, 6, a, b, c, d];
         let (state, ours): (&mut Negotiation, &[u8]) = if protocol == LCP {
             if code == REQUEST || code == 5 {
                 self.ipcp = Negotiation::default();
@@ -110,7 +119,7 @@ impl Ppp {
         };
         match code {
             REQUEST => {
-                let Some((answer, payload)) = configure(protocol, options) else {
+                let Some((answer, payload)) = configure(&self.profile, protocol, options) else {
                     return;
                 };
                 if !state.requested || state.open() {
@@ -138,7 +147,7 @@ impl Ppp {
     }
 }
 
-fn configure(protocol: u16, options: &[u8]) -> Option<(u8, Vec<u8>)> {
+fn configure(profile: &Profile, protocol: u16, options: &[u8]) -> Option<(u8, Vec<u8>)> {
     let mut reject = Vec::new();
     let mut nak = Vec::new();
     let mut has_address = false;
@@ -155,7 +164,11 @@ fn configure(protocol: u16, options: &[u8]) -> Option<(u8, Vec<u8>)> {
             (LCP, 1, 4) | (LCP, 2 | 5, 6) => {}
             (IPCP, kind @ (3 | 129 | 131), 6) => {
                 has_address |= kind == 3;
-                let address = if kind == 3 { CLIENT } else { PEER };
+                let address = if kind == 3 {
+                    profile.client
+                } else {
+                    profile.peer
+                };
                 if opt[2..] != address {
                     nak.extend([kind, 6]);
                     nak.extend(address);
@@ -166,7 +179,7 @@ fn configure(protocol: u16, options: &[u8]) -> Option<(u8, Vec<u8>)> {
     }
     if protocol == IPCP && !has_address {
         nak.extend([3, 6]);
-        nak.extend(CLIENT);
+        nak.extend(profile.client);
     }
     if !reject.is_empty() {
         Some((REJECT, reject))
@@ -230,7 +243,7 @@ fn transport_checksum(ip: &[u8]) -> u16 {
     checksum(&ip[12..], ip[9] as u32 + (ip.len() - 20) as u32)
 }
 
-fn ip_reply(ip: &[u8]) -> Option<Vec<u8>> {
+fn ip_reply(profile: &Profile, ip: &[u8]) -> Option<Vec<u8>> {
     // Only unfragmented IPv4 without options, addressed to this peer.
     if ip.len() < 28
         || ip[0] != 0x45
@@ -238,8 +251,8 @@ fn ip_reply(ip: &[u8]) -> Option<Vec<u8>> {
         || word(&ip[6..]) & !0x4000 != 0
         || ip[8] == 0
         || checksum(&ip[..20], 0) != 0
-        || ip[12..16] != CLIENT
-        || ip[16..20] != PEER
+        || ip[12..16] != profile.client
+        || ip[16..20] != profile.peer
     {
         return None;
     }
@@ -253,7 +266,7 @@ fn ip_reply(ip: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         // Both TLS endpoints run in the guest. Swap only the addresses so
-        // each socket sees its peer at 192.0.2.1. Both checksums stay valid.
+        // each socket sees the PPP peer. Both checksums stay valid.
         let mut reply = ip.to_vec();
         reply[12..20].rotate_left(4);
         return Some(reply);
@@ -270,8 +283,7 @@ fn ip_reply(ip: &[u8]) -> Option<Vec<u8>> {
         53 => {
             // One IN A question, with the answer name pointing to the question.
             let dns = &mut reply[28..];
-            let question = b"\x04echo\x04test\0\0\x01\0\x01";
-            if !dns.get(12..)?.eq_ignore_ascii_case(question)
+            if !dns.get(12..)?.eq_ignore_ascii_case(profile.dns_question)
                 || dns[2] & 0xf8 != 0
                 || word(&dns[4..]) != 1
             {
@@ -280,7 +292,7 @@ fn ip_reply(ip: &[u8]) -> Option<Vec<u8>> {
             dns[2] |= 0x84; // response, authoritative
             dns[3..12].copy_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0]);
             reply.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
-            reply.extend(PEER);
+            reply.extend(profile.peer);
         }
         _ => return None,
     }
@@ -308,11 +320,12 @@ fn set_checksums(ip: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AUXILIARY, PRIMARY};
 
-    fn datagram(port: u8, payload: &[u8]) -> Vec<u8> {
+    fn datagram(profile: &Profile, port: u8, payload: &[u8]) -> Vec<u8> {
         let mut ip = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0];
-        ip.extend(CLIENT);
-        ip.extend(PEER);
+        ip.extend(profile.client);
+        ip.extend(profile.peer);
         ip.extend([0xc0, 1, 0, port, 0, 0, 0, 0]);
         ip.extend_from_slice(payload);
         set_checksums(&mut ip);
@@ -345,7 +358,7 @@ mod tests {
         control(&mut request, IPCP, ACK, 2, &[3, 6, 192, 0, 2, 1]);
         ppp.receive(&request);
         assert!(!ppp.is_up());
-        let mut ip = datagram(7, &[0, 0x7d, 0x7e, 0xff, 42]);
+        let mut ip = datagram(&PRIMARY, 7, &[0, 0x7d, 0x7e, 0xff, 42]);
         let mut udp = Vec::new();
         send(&mut udp, IPV4, &ip);
         assert!(ppp.receive(&udp).is_empty());
@@ -366,27 +379,52 @@ mod tests {
     }
 
     #[test]
+    fn auxiliary_network_rejects_cross_routed_packets_and_names() {
+        let options = [3, 6, 0, 0, 0, 0, 129, 6, 0, 0, 0, 0];
+        assert_eq!(
+            configure(&AUXILIARY, IPCP, &options),
+            Some((NAK, vec![3, 6, 198, 51, 100, 2, 129, 6, 198, 51, 100, 1]))
+        );
+        let udp = datagram(&AUXILIARY, 7, b"aux");
+        let reply = ip_reply(&AUXILIARY, &udp).unwrap();
+        assert_eq!(&reply[12..20], &[198, 51, 100, 1, 198, 51, 100, 2]);
+        assert_eq!(&reply[28..], b"aux");
+        assert!(ip_reply(&PRIMARY, &udp).is_none());
+        assert!(ip_reply(&AUXILIARY, &datagram(&PRIMARY, 7, b"aux")).is_none());
+
+        let mut query = b"ab\x01\0\0\x01\0\0\0\0\0\0".to_vec();
+        query.extend(b"\x03aux\x04test\0\0\x01\0\x01");
+        let answer = ip_reply(&AUXILIARY, &datagram(&AUXILIARY, 53, &query)).unwrap();
+        assert!(answer.ends_with(&[198, 51, 100, 1]));
+        assert!(ip_reply(&PRIMARY, &datagram(&PRIMARY, 53, &query)).is_none());
+        query.truncate(12);
+        query.extend(PRIMARY.dns_question);
+        assert!(ip_reply(&AUXILIARY, &datagram(&AUXILIARY, 53, &query)).is_none());
+    }
+
+    #[test]
     fn answers_only_the_test_name() {
         let mut query = datagram(
+            &PRIMARY,
             53,
             b"ab\x01\0\0\x01\0\0\0\0\0\0\x04Echo\x04Test\0\0\x01\0\x01",
         );
-        let answer = ip_reply(&query).unwrap();
+        let answer = ip_reply(&PRIMARY, &query).unwrap();
         assert_eq!(&answer[28..36], b"ab\x85\0\0\x01\0\x01");
-        assert!(answer.ends_with(&PEER));
+        assert!(answer.ends_with(&PRIMARY.peer));
         assert_eq!(transport_checksum(&answer), 0);
         assert_eq!(checksum(&answer[..20], 0), 0);
         query[41] = b'X';
         set_checksums(&mut query);
-        assert!(ip_reply(&query).is_none());
+        assert!(ip_reply(&PRIMARY, &query).is_none());
     }
 
     #[test]
     fn reflects_only_valid_https_segments() {
         let segment = |src: u16, dst: u16, offset: u8| {
             let mut ip = vec![0x45, 0, 0, 40, 0, 1, 0x40, 0, 64, 6, 0, 0];
-            ip.extend(CLIENT);
-            ip.extend(PEER);
+            ip.extend(PRIMARY.client);
+            ip.extend(PRIMARY.peer);
             ip.extend(src.to_be_bytes());
             ip.extend(dst.to_be_bytes());
             ip.extend([0, 0, 0, 1, 0, 0, 0, 0, offset, 2, 8, 0, 0, 0, 0, 0]);
@@ -398,16 +436,16 @@ mod tests {
         };
         for (src, dst) in [(49152, 443), (443, 49152)] {
             let mut ip = segment(src, dst, 0x50);
-            let reflected = ip_reply(&ip).unwrap();
-            assert_eq!(&reflected[12..16], &PEER);
-            assert_eq!(&reflected[16..20], &CLIENT);
+            let reflected = ip_reply(&PRIMARY, &ip).unwrap();
+            assert_eq!(&reflected[12..16], &PRIMARY.peer);
+            assert_eq!(&reflected[16..20], &PRIMARY.client);
             assert_eq!(&reflected[20..], &ip[20..]);
             assert_eq!(transport_checksum(&reflected), 0);
-            assert!(ip_reply(&reflected).is_none());
+            assert!(ip_reply(&PRIMARY, &reflected).is_none());
             ip[25] ^= 1;
-            assert!(ip_reply(&ip).is_none());
+            assert!(ip_reply(&PRIMARY, &ip).is_none());
         }
-        assert!(ip_reply(&segment(49152, 80, 0x50)).is_none());
-        assert!(ip_reply(&segment(49152, 443, 0x60)).is_none());
+        assert!(ip_reply(&PRIMARY, &segment(49152, 80, 0x50)).is_none());
+        assert!(ip_reply(&PRIMARY, &segment(49152, 443, 0x60)).is_none());
     }
 }

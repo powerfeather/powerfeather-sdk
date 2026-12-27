@@ -1,6 +1,6 @@
 //! Deterministic examples from the SIM7070/7080/7090 AT manual V1.05.
 //! Only the fixture's carrier, SIM, SMS and GNSS data exist.
-use crate::{cmux::Cmux, ppp::Ppp};
+use crate::{cmux::Cmux, ppp::Ppp, Profile};
 use std::collections::VecDeque;
 
 const OK: &str = "\r\nOK\r\n";
@@ -10,6 +10,7 @@ const BINARY: &str = "0004039121F30004622110000000000400010203";
 
 #[derive(Default)]
 pub struct Modem {
+    pub(crate) profile: Profile,
     pub tx: VecDeque<u8>,
     pub shutdown: bool,
     pub sleeping: bool,
@@ -104,12 +105,12 @@ impl Modem {
                 }
                 "\r\nSIMCOM_SIM7080\r\n\r\nOK\r\n"
             }
-            "AT+CGSN" => "\r\n359123456789012\r\n\r\nOK\r\n",
+            "AT+CGSN" => self.profile.imei,
             "AT+CMUX=0,0,5,127" => {
                 self.cmux = Some(Cmux::default());
                 OK
             }
-            "AT+CGMR" => "\r\nRevision:1951B02SIM7080\r\n\r\nOK\r\n",
+            "AT+CGMR" => self.profile.firmware,
             "AT+CPIN?" if self.no_sim => "\r\n+CME ERROR: 10\r\n",
             "AT+CPIN?" => "\r\n+CPIN: READY\r\n\r\nOK\r\n",
             "AT+CSQ" => "\r\n+CSQ: 21,99\r\n\r\nOK\r\n",
@@ -119,13 +120,13 @@ impl Modem {
                 "\r\n+CEREG: 0,2\r\n\r\nOK\r\n"
             }
             "AT+CEREG?" => "\r\n+CEREG: 0,1\r\n\r\nOK\r\n",
-            "AT+CGDCONT=1,\"IP\",\"test.apn\"" if self.registered => {
+            _ if self.registered && line == self.profile.context => {
                 self.apn = true;
                 OK
             }
             "ATD*99#" if self.apn && self.no_dial => "\r\nNO CARRIER\r\n",
             "ATD*99#" if self.apn => {
-                self.ppp = Some(Ppp::default());
+                self.ppp = Some(Ppp::new(self.profile));
                 self.delay_reply = self.late_connect;
                 "\r\nCONNECT\r\n"
             }
@@ -233,6 +234,34 @@ impl Modem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_identities_and_apns_survive_power_cycles() {
+        let mut primary = crate::Wing::default();
+        let mut aux = crate::Wing::default();
+        aux.pins.pins.insert("AUXILIARY".into(), 1);
+        for _ in 0..2 {
+            primary.reset_modem();
+            aux.reset_modem();
+            let a = &mut primary.modem;
+            let b = &mut aux.modem;
+            assert_ne!(a.answer("AT+CGSN"), b.answer("AT+CGSN"));
+            assert_eq!(
+                a.answer("AT+CGMR"),
+                "\r\nRevision:1951B02SIM7080\r\n\r\nOK\r\n"
+            );
+            assert!(b.answer("AT+CGMR").contains("1951B02SIM7080-AUX"));
+            a.registered = true;
+            b.registered = true;
+            assert_eq!(a.answer("AT+CGDCONT=1,\"IP\",\"aux.apn\""), ERROR);
+            assert_eq!(b.answer("AT+CGDCONT=1,\"IP\",\"test.apn\""), ERROR);
+            assert_eq!(a.answer("AT+CGDCONT=1,\"IP\",\"test.apn\""), OK);
+            assert_eq!(b.answer("ATD*99#"), ERROR);
+            assert_eq!(b.answer("AT+CGDCONT=1,\"IP\",\"aux.apn\""), OK);
+            assert_eq!(a.answer("ATD*99#"), "\r\nCONNECT\r\n");
+            assert_eq!(b.answer("ATD*99#"), "\r\nCONNECT\r\n");
+        }
+    }
 
     #[test]
     fn rejects_unexpected_commands_and_does_not_dial_early() {

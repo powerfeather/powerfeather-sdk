@@ -1,0 +1,16 @@
+[package]
+name = "sim7080g-wing"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# esp-emu v1.6.0. The simulator and its virtual parts must agree on the ABI.
+esp-part = { git = "https://github.com/espressif/esp-emulator.git", rev = "4e3f2e00b798f093b1a1fab2edeacc90db3e7384" }
+
+[profile.release]
+opt-level = "s"
+strip = true

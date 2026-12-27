@@ -1,0 +1,18 @@
+{
+  "parts": {
+    "wing": {
+      "module": "sim7080g_wing.wasm",
+      "pins": {
+        "TX": 42,
+        "RX": 44,
+        "PWRKEY": 18,
+        "CLK": 45,
+        "DTR": 3,
+        "STATUS": 2,
+        "RI": 8,
+        "CTS": 9,
+        "EN_3V3": 4
+      }
+    }
+  }
+}

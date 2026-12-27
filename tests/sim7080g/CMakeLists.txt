@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.16)
+project(sim7080g_host LANGUAGES CXX)
+
+enable_testing()
+set(sdk ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+set(wing ${sdk}/Wings/SIM7080G)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+add_executable(sms sms.cpp ${wing}/Sms.cpp)
+add_executable(response response.cpp)
+add_executable(driver driver.cpp ${wing}/SIM7080G.cpp ${wing}/Sms.cpp)
+foreach(test sms response driver)
+    target_include_directories(${test} PRIVATE ${sdk})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${test} PRIVATE -Wall -Wextra -Werror -pedantic -UNDEBUG
+                              -fno-exceptions -fno-rtti)
+    endif()
+    add_test(NAME ${test} COMMAND ${test})
+endforeach()

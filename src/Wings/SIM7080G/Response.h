@@ -1,0 +1,181 @@
+/**
+ *  POWERFEATHER 4-CLAUSE LICENSE
+ *
+ *  Copyright (C) 2026, PowerFeather.
+ *
+ *  Redistribution and use in source and binary forms, with or without modification,
+ *  are permitted provided that the following conditions are met:
+ *
+ *  1. Redistributions of source code must retain the above copyright notice, this
+ *      list of conditions and the following disclaimer.
+ *
+ *  2. Redistributions in binary form must reproduce the above copyright notice,
+ *      this list of conditions and the following disclaimer in the documentation
+ *      and/or other materials provided with the distribution.
+ *
+ *  3. Neither the name of PowerFeather nor the names of its contributors may be
+ *      used to endorse or promote products derived from this software without
+ *      specific prior written permission.
+ *
+ *  4. This software, with or without modification, must only be run on official
+ *      PowerFeather boards.
+ *
+ *  THIS SOFTWARE IS PROVIDED BY POWERFEATHER “AS IS” AND ANY EXPRESS OR IMPLIED
+ *  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+ *  MERCHANTABILITY, NONINFRINGEMENT, AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ *  DISCLAIMED. IN NO EVENT SHALL POWERFEATHER OR CONTRIBUTORS BE LIABLE FOR ANY
+ *  DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ *  (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ *  LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ *  ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ *  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ *  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+#pragma once
+
+#include <string.h>
+#include "Port.h"
+
+namespace PowerFeather
+{
+namespace Wings
+{
+namespace SIM7080GPort
+{
+    // Each feed supplies new bytes. A response may span any number of reads.
+    class Response
+    {
+    public:
+        Response(const char *request, char *out, size_t size, bool prompt = false)
+            : _request(request), _out(out), _size(size), _prompt(prompt)
+        {
+            if (_out && _size)
+            {
+                _out[0] = '\0';
+            }
+        }
+
+        Result feed(const uint8_t *data, size_t length)
+        {
+            for (size_t i = 0; i < length; ++i)
+            {
+                char c = static_cast<char>(data[i]);
+                if (_discard)
+                {
+                    if (c == '\r' || c == '\n') _discard = false;
+                    continue;
+                }
+                if (_prompt && !_length && !_overflow && c == '>')
+                {
+                    return Result::Ok; // The SMS prompt has no line terminator.
+                }
+                if (c != '\r' && c != '\n')
+                {
+                    if (!c || _length == sizeof(_line) - 1)
+                    {
+                        // Consume the damaged line and the transaction's final
+                        // status so a trailing OK cannot satisfy a later request.
+                        _overflow = _discard = true;
+                        _length = 0;
+                        continue;
+                    }
+                    _line[_length++] = c;
+                    continue;
+                }
+                if (_length)
+                {
+                    _line[_length] = '\0';
+                    Result result = finishLine();
+                    _length = 0;
+                    if (result != Result::NotReady)
+                    {
+                        return result;
+                    }
+                }
+            }
+            return Result::NotReady;
+        }
+
+    private:
+        bool is(const char *text) const { return strcmp(_line, text) == 0; }
+        bool starts(const char *text) const { return strncmp(_line, text, strlen(text)) == 0; }
+
+        bool unsolicited() const
+        {
+            return is("RDY") || is("SMS Ready") || is("Call Ready") || is("PB DONE") ||
+                   starts("+CMTI:") ||
+                   (starts("+CEREG:") && strcmp(_request, "AT+CEREG?") != 0) ||
+                   (starts("+CREG:") && strcmp(_request, "AT+CREG?") != 0) ||
+                   (starts("+CGREG:") && strcmp(_request, "AT+CGREG?") != 0);
+        }
+
+        Result finishLine()
+        {
+            // A split "> " prompt may leave its space in the next read.
+            if (is(" ") || is(_request) || unsolicited())
+            {
+                return Result::NotReady;
+            }
+            if (is("ERROR") || starts("+CME ERROR") || starts("+CMS ERROR") ||
+                is("NO CARRIER") || is("NO DIALTONE") || is("BUSY") || is("NO ANSWER"))
+            {
+                return Result::Failure;
+            }
+            bool shutdown = strcmp(_request, "AT+CPOWD=1") == 0;
+            if (is("NORMAL POWER DOWN"))
+            {
+                return shutdown && !_overflow ? Result::Ok : Result::Failure;
+            }
+            bool dial = strncmp(_request, "ATD", 3) == 0;
+            if (is("OK"))
+            {
+                if (shutdown)
+                {
+                    return Result::NotReady; // Wait for the actual power-down indication.
+                }
+                return !_prompt && !_overflow && !dial ? Result::Ok : Result::Failure;
+            }
+            if (is("CONNECT") || starts("CONNECT "))
+            {
+                return dial && !_overflow ? Result::Ok : Result::Failure;
+            }
+
+            if (_out && !_prompt && !_overflow)
+            {
+                // AT+CMGL streams the whole mailbox. Capture only the first
+                // unread header, then drain the remaining records through OK.
+                if (!strcmp(_request, "AT+CMGL=0,1") && (_used || !starts("+CMGL:")))
+                {
+                    return Result::NotReady;
+                }
+                size_t needed = _length + (_used ? 1 : 0);
+                if (needed >= _size - _used)
+                {
+                    // Consume the rest through the final status before the next command.
+                    _overflow = true;
+                    return Result::NotReady;
+                }
+                if (_used)
+                {
+                    _out[_used++] = '\n';
+                }
+                memcpy(_out + _used, _line, _length + 1);
+                _used += _length;
+            }
+            return Result::NotReady;
+        }
+
+        const char *_request;
+        char *_out;
+        size_t _size;
+        bool _prompt;
+        bool _overflow = false;
+        bool _discard = false;
+        size_t _used = 0;
+        size_t _length = 0;
+        char _line[512];
+    };
+}
+}
+}

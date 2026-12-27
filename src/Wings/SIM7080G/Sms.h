@@ -50,7 +50,7 @@ namespace Sms
 
     // SMS-DELIVER only. Unsupported or malformed PDUs return Failure.
     Result decode(const char *hex, char *number, size_t numberCapacity,
-                  char *text, size_t textCapacity);
+                  char *text, size_t textCapacity, size_t tpduBytes = 0);
 }
 }
 }

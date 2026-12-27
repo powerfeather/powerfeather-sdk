@@ -231,7 +231,7 @@ namespace Sms
     }
 
     Result decode(const char *hex, char *number, size_t numberCapacity,
-                  char *text, size_t textCapacity)
+                  char *text, size_t textCapacity, size_t tpduBytes)
     {
         if (!hex || !number || !numberCapacity || !text || !textCapacity)
             return Result::InvalidArg;
@@ -248,6 +248,7 @@ namespace Sms
         }
         if (!size || pdu[0] > 11 || pdu[0] == 1 || size < size_t(pdu[0]) + 14)
             return Result::Failure;
+        if (tpduBytes && size - 1 - pdu[0] != tpduBytes) return Result::Failure;
         if (pdu[0])
         {
             size_t n = 2 * (pdu[0] - 1);

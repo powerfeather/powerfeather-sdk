@@ -43,15 +43,17 @@ static bool testUdp()
     return ok;
 }
 
-enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp, Miswired };
+enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
+                Miswired, Searching, LateConnect };
 
 static void exerciseWing()
 {
-    // Three optional active-low jumpers select assertions in this test image.
+    // Active-low jumpers select assertions independently of the modem.
+    constexpr gpio_num_t pins[] = {GPIO_NUM_15, GPIO_NUM_16, GPIO_NUM_17, GPIO_NUM_21};
     int scenario = Normal;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
-        auto pin = static_cast<gpio_num_t>(15 + i);
+        auto pin = pins[i];
         EXPECT(gpio_set_direction(pin, GPIO_MODE_INPUT) == ESP_OK);
         EXPECT(gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY) == ESP_OK);
         if (!gpio_get_level(pin)) scenario |= 1 << i;
@@ -88,6 +90,26 @@ static void exerciseWing()
             EXPECT(gpio_get_level(GPIO_NUM_2));
             CHECK(modem.deinit());
             esp_rom_printf("PASS shutdown timeout\n");
+            return;
+        }
+        if (scenario == Searching)
+        {
+            EXPECT(modem.connect("test.apn", 3500) == Result::Timeout);
+            SIM7080G::Registration registration;
+            CHECK(modem.getRegistration(registration));
+            EXPECT(registration == SIM7080G::Registration::Searching);
+            CHECK(modem.deinit());
+            esp_rom_printf("PASS registration timeout\n");
+            return;
+        }
+        if (scenario == LateConnect)
+        {
+            EXPECT(modem.connect("test.apn", 3200) == Result::Timeout);
+            vTaskDelay(pdMS_TO_TICKS(4000)); // The late CONNECT is now on the wire.
+            EXPECT(modem.getModel(model, sizeof(model)) == Result::InvalidState);
+            EXPECT(modem.shutdown() == Result::InvalidState);
+            CHECK(modem.deinit());
+            esp_rom_printf("PASS late CONNECT isolated\n");
             return;
         }
         if (scenario == MissingSim || scenario == Denied || scenario == DialFailed)

@@ -19,6 +19,9 @@ pub struct Modem {
     pub deny: bool,
     pub no_dial: bool,
     pub booting: bool,
+    pub searching: bool,
+    pub late_connect: bool,
+    pub delay_reply: bool,
     echo_off: bool,
     registered: bool,
     apn: bool,
@@ -112,7 +115,7 @@ impl Modem {
             "AT+CSQ" => "\r\n+CSQ: 21,99\r\n\r\nOK\r\n",
             "AT+CEREG?" if self.deny => "\r\n+CEREG: 0,3\r\n\r\nOK\r\n",
             "AT+CEREG?" if !self.registered => {
-                self.registered = true;
+                self.registered = !self.searching;
                 "\r\n+CEREG: 0,2\r\n\r\nOK\r\n"
             }
             "AT+CEREG?" => "\r\n+CEREG: 0,1\r\n\r\nOK\r\n",
@@ -123,6 +126,7 @@ impl Modem {
             "ATD*99#" if self.apn && self.no_dial => "\r\nNO CARRIER\r\n",
             "ATD*99#" if self.apn => {
                 self.ppp = Some(Ppp::default());
+                self.delay_reply = self.late_connect;
                 "\r\nCONNECT\r\n"
             }
             "AT+CGNSPWR=1" => {

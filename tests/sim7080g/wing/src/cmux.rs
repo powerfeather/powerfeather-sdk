@@ -135,12 +135,14 @@ impl Cmux {
                     b"OK\r\n"
                 }
                 (1, b"AT+CEREG?") if modem.deny => b"+CEREG: 1,3\r\nOK\r\n",
+                (1, b"AT+CEREG?") if modem.searching => b"+CEREG: 1,2\r\nOK\r\n",
                 (1, b"AT+CEREG?") => b"+CEREG: 1,1\r\nOK\r\n",
                 (2, b"ATD*99***1#") if self.apn => {
                     if modem.no_dial || modem.no_sim || modem.deny {
                         b"NO CARRIER\r\n"
                     } else {
                         self.ppp = Some(Ppp::default());
+                        modem.delay_reply = modem.late_connect;
                         b"CONNECT\r\n"
                     }
                 }

@@ -16,6 +16,8 @@ CASES = {
     "hang_shutdown": "shutdown timeout",
     "retained_ppp": "retained data safe",
     "miswired": "missing UART",
+    "searching": "registration timeout",
+    "late_connect": "late CONNECT isolated",
 }
 
 
@@ -30,14 +32,14 @@ def board_for(case, part):
     wing["module"] = str(part.resolve())
     pins = wing["pins"]
     selection = list(CASES).index(case)
-    for bit in range(3):
+    for bit, pin in enumerate((15, 16, 17, 21)):
         if selection & (1 << bit):
-            pins[f"TEST_{bit}"] = 15 + bit
+            pins[f"TEST_{bit}"] = pin
     if case == "bypass":
         pins["PROBE_CLK"] = pins.pop("CLK")
     elif case == "miswired":
         pins["TX"] = 41
-    elif case in {"no_sim", "denied", "no_carrier", "hang_shutdown"}:
+    elif case in {"no_sim", "denied", "no_carrier", "hang_shutdown", "searching", "late_connect"}:
         pins[case.upper()] = 0
     return board, selection
 
@@ -46,6 +48,8 @@ def check_trace(case, trace, zephyr):
     key = False
     clock_data, widths = [], []
     key_rise = status_fall = None
+    dial_ms = connect_ms = None
+    dial = b"ATD*99***1#\r" if zephyr else b"ATD*99#\r"
     tx, rx = bytearray(), bytearray()
     for row in trace.splitlines():
         event = json.loads(row)
@@ -54,8 +58,12 @@ def check_trace(case, trace, zephyr):
         if "UartTx" in msg:
             require(msg["UartTx"]["port"] == 1, "unexpected UART")
             tx.extend(msg["UartTx"]["data"])
+            if case == "late_connect" and dial_ms is None and dial in tx:
+                dial_ms = ms
         if "UartRx" in msg:
             rx.extend(msg["UartRx"]["data"])
+            if case == "late_connect" and connect_ms is None and b"CONNECT\r\n" in rx:
+                connect_ms = ms
         driven = msg.get("GpioDrive", {})
         if driven.get("pin") == 2 and not driven["level"]:
             status_fall = ms
@@ -84,10 +92,16 @@ def check_trace(case, trace, zephyr):
     require(1000 <= widths[-1] < 1200, f"unsafe PWRKEY width {widths[-1]} ms")
     if case != "bypass":
         require(widths[0] < 1000, "boost selection held PWRKEY too long")
-    dials = {"normal": 1 if zephyr else 2, "no_carrier": 1, "retained_ppp": 1}.get(case, 0)
-    dial = b"ATD*99***1#\r" if zephyr else b"ATD*99#\r"
+    dials = {"normal": 1 if zephyr else 2, "no_carrier": 1,
+             "retained_ppp": 1, "late_connect": 1}.get(case, 0)
     require(tx.count(dial) == dials, f"unexpected number of dial attempts ({tx.count(dial)})")
-    if case in {"no_sim", "denied"}:
+    if case == "late_connect":
+        require(dial_ms is not None and connect_ms is not None and connect_ms - dial_ms >= 4400,
+                "expected a CONNECT arriving after dial timeout")
+        require(b"AT+CGMM" not in tx.split(dial)[1], "reused the abandoned terminal")
+    if case == "searching":
+        require(tx.count(b"AT+CEREG?") >= 3, "missing registration polls")
+    if case in {"no_sim", "denied", "searching"}:
         require(b"AT+CGDCONT=" not in tx, "configured a PDP context without admission")
     if case in {"normal", "bypass", "hang_shutdown"}:
         require(tx.count(b"AT+CPOWD=1\r") == 1, "expected one normal shutdown request")

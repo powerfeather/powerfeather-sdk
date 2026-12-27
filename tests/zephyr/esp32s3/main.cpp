@@ -34,16 +34,18 @@ static bool testUdp()
     return ok;
 }
 
-enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp, Miswired };
+enum Scenario { Normal, Bypass, MissingSim, Denied, DialFailed, ShutdownHung, RetainedPpp,
+                Miswired, Searching, LateConnect };
 
 static int testWing()
 {
     const device *gpio = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+    constexpr gpio_pin_t pins[] = {15, 16, 17, 21};
     int scenario = Normal;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 4; ++i)
     {
-        if (gpio_pin_configure(gpio, 15 + i, GPIO_INPUT | GPIO_PULL_UP)) return 1;
-        if (!gpio_pin_get_raw(gpio, 15 + i)) scenario |= 1 << i;
+        if (gpio_pin_configure(gpio, pins[i], GPIO_INPUT | GPIO_PULL_UP)) return 1;
+        if (!gpio_pin_get_raw(gpio, pins[i])) scenario |= 1 << i;
     }
     printk("Wing scenario %d\n", scenario);
     if (gpio_pin_configure(gpio, 4, GPIO_OUTPUT_HIGH)) return 1;
@@ -79,6 +81,26 @@ static int testWing()
         if (modem.shutdown() != Result::Timeout || !gpio_pin_get_raw(gpio, 2)) return 1;
         CHECK(modem.deinit());
         printk("PASS shutdown timeout\n");
+        return 0;
+    }
+    if (scenario == Searching)
+    {
+        if (modem.connect("test.apn", 3500) != Result::Timeout) return 1;
+        SIM7080G::Registration registration;
+        CHECK(modem.getRegistration(registration));
+        if (registration != SIM7080G::Registration::Searching) return 1;
+        CHECK(modem.deinit());
+        printk("PASS registration timeout\n");
+        return 0;
+    }
+    if (scenario == LateConnect)
+    {
+        if (modem.connect("test.apn", 3200) != Result::Timeout) return 1;
+        k_msleep(4000);
+        if (modem.getModel(model, sizeof(model)) != Result::NotReady ||
+            modem.shutdown() != Result::NotReady) return 1;
+        CHECK(modem.deinit());
+        printk("PASS late CONNECT isolated\n");
         return 0;
     }
     if (scenario == MissingSim || scenario == Denied || scenario == DialFailed)

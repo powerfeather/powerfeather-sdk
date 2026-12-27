@@ -34,6 +34,8 @@ impl Wing {
         self.modem.hang_shutdown = p.contains_key("HANG_SHUTDOWN");
         self.modem.deny = p.contains_key("DENIED");
         self.modem.no_dial = p.contains_key("NO_CARRIER");
+        self.modem.searching = p.contains_key("SEARCHING");
+        self.modem.late_connect = p.contains_key("LATE_CONNECT");
         self.ri_until = 0;
         self.power_down = None;
     }
@@ -122,6 +124,9 @@ impl Device for Wing {
         }
         if std::mem::take(&mut self.modem.ring) {
             self.ri_until = now_ns + 120_000_000;
+        }
+        if std::mem::take(&mut self.modem.delay_reply) {
+            self.next_byte = now_ns + 4_500_000_000;
         }
         let visible = self.power.visible();
         if self.last_status != Some(visible) {

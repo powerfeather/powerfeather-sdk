@@ -14,4 +14,12 @@ config ESP32S3_POWERFEATHER_V2
 
 endchoice
 
+config POWERFEATHER_SIM7080G
+    bool "SIM7080G Wing"
+    depends on IDF_TARGET_ESP32S3
+    select LWIP_PPP_SUPPORT
+    help
+        Enable the SIM7080G Wing on UART1. Add espressif/esp_modem
+        to the application dependencies.
+
 endmenu

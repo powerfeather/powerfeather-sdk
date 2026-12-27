@@ -6,5 +6,9 @@ discussion: "https://forum.powerfeather.dev/t/firmware-sdk"
 repository: "https://github.com/PowerFeather/powerfeather-sdk.git"
 issues: "https://github.com/PowerFeather/powerfeather-sdk/issues"
 license: "PowerFeather 4-Clause License"
+files:
+  exclude:
+    - "tests/**"
+    - "zephyr/**"
 dependencies:
   idf: ">=5.2,<=5.5"

@@ -11,6 +11,18 @@ The following boards are supported:
 
 Setup for supported platforms is documented on [docs.powerfeather.dev/sdk/setup](https://docs.powerfeather.dev/sdk/setup).
 
+## SIM7080G Wing
+
+The [SIM7080G Wing guide](docs/sim7080g.md) covers power sequencing,
+cellular data over PPP, GNSS, SMS, UART sleep, PSM and eDRX. The C++ API
+is part of the same SDK. ESP-IDF applications opt in through menuconfig.
+Arduino-ESP32 uses the bundled modem stack. The full source checkout
+includes a [Zephyr module and shield](zephyr/README.md) that can be
+used independently of the Mainboard implementation.
+
+Wing support is experimental. The [virtual Wing tests](tests/sim7080g/README.md)
+exercise the firmware before physical board and carrier validation.
+
 ## V2 API Units
 
 The high-level `Mainboard` voltage APIs use `float` values in volts. Current APIs use `float` values in milliamperes.
@@ -23,12 +35,14 @@ with the V2 API, while a charging current limit of `100` mA should be passed as 
 
 - [EnterShipMode](https://github.com/PowerFeather/powerfeather-sdk/tree/main/examples/EnterShipMode) - Demonstrates how to enter ship mode for Arduino.
 - [SupplyAndBatteryInfo](https://github.com/PowerFeather/powerfeather-sdk/tree/main/examples/SupplyAndBatteryInfo) - Demonstrates how to retrieve basic information about the external supply and battery for Arduino.
+- [SIM7080GDiagnostics](examples/SIM7080GDiagnostics) - Identify the modem and inspect SIM and network status without dialing.
+- [SIM7080GMailbox](examples/SIM7080GMailbox) - Respond to ring indication (RI) and inspect unread messages without deleting them.
 
 ### ESP-IDF
 
 - [enter_ship_mode](https://github.com/PowerFeather/powerfeather-sdk/tree/main/examples/enter_ship_mode) - Demonstrates how to enter ship mode for ESP-IDF.
 - [supply_and_battery_info](https://github.com/PowerFeather/powerfeather-sdk/tree/main/examples/supply_and_battery_info) - Demonstrates how to retrieve basic information about the external supply and battery for ESP-IDF.
-
+- [sim7080g_telemetry](examples/sim7080g_telemetry) - Check battery charge, send a verified HTTPS POST over PPP and shut down the modem.
 
 ## Links
 

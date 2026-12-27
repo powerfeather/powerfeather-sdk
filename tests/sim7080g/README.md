@@ -1,36 +1,155 @@
 # Virtual SIM7080G Wing
 
-This test fixture runs **inside esp-emu 1.6.0**. The ESP32-S3 firmware sees
-the Wing through UART1 and GPIO. No host serial port, SIM card, network
-listener or real board is needed. Keep this firmware off physical boards.
+Build real ESP32-S3 test firmware and boot it against a simulated Wing in
+[esp-emu 1.6.0](https://github.com/espressif/esp-emulator/releases/tag/v1.6.0).
+The [WebAssembly part](wing/src) runs inside the emulator. It has its own
+power latch, UART, command interpreter, basic CMUX and IPv4 PPP peer.
+It retains state across host resets. Keep these test images off physical
+boards. They drive GPIOs, send a synthetic SMS and delete a test record.
 
-The fixture uses the Wing schematic's power sequence. D10 drives both PWRKEY
-and the boost latch data input. D11 clocks the latch. Removing CLK from
-the board description selects the JP1 bypass configuration. STATUS can go
-low while the modem is still powered if the mainboard's header supply is off.
-Resetting the emulated ESP32-S3 preserves the state of the Wing.
-
-Build the part from the SDK root with Rust and the WebAssembly target installed.
+Use dedicated development environments with their own home, toolchains
+and caches. Commands below start at the SDK root. Use a fresh working
+directory for each toolchain version. The ESP-IDF component manager also
+writes ignored files beneath the test application.
 
 ```sh
-export CARGO_TARGET_DIR="$PWD/.dev/tmp/sim7080g/target"
-cargo test --locked --manifest-path tests/sim7080g/wing/Cargo.toml
+sdk="$PWD"
+work="$sdk/.dev/tmp/sim7080g"
+mkdir -p "$work"
+```
+
+## Fast tests
+
+The C++ tests need CMake and a C++11 compiler. They exercise the driver
+through a fake port, feed partial AT responses byte by byte and check SMS
+encoding and decoding. GCC and Clang builds disable exceptions and RTTI.
+
+```sh
+cmake -S tests/sim7080g -B "$work/host" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"
+cmake --build "$work/host" --parallel 3
+ctest --test-dir "$work/host" --output-on-failure
+```
+
+For the independent Zephyr cellular lifecycle test, follow the
+[native_sim instructions](../../zephyr/README.md#native-simulation).
+
+## Build the virtual Wing
+
+Use Rust with the `wasm32-unknown-unknown` target. Cargo pins the
+`esp-part` dependency to the emulator release. Put `esp-emu` on PATH.
+
+```sh
+export CARGO_TARGET_DIR="$work/target"
+manifest=tests/sim7080g/wing/Cargo.toml
+cargo test --locked --manifest-path "$manifest"
 cargo build --locked --release --target wasm32-unknown-unknown \
-  --manifest-path tests/sim7080g/wing/Cargo.toml
+  --manifest-path "$manifest"
+part="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/sim7080g_wing.wasm"
 ```
 
-For a custom ESP-IDF or Arduino test image, place the board definition next
-to the compiled part. Supply a merged ESP32-S3 flash image in FIRMWARE.
+## Run one or more firmware suites
+
+Each suite takes a single flash image and the same WebAssembly part.
+The runner generates a board definition for each scenario. Add one or
+more `--case` arguments to select individual cases. For each case the
+output directory contains `board.json`, `console.log` and `trace.jsonl`.
+A nonzero exit indicates a build-independent test failure or timeout.
+
+### ESP-IDF
+
+Use an exported ESP-IDF 5.2 or 5.5 environment with the ESP32-S3 toolchain,
+Ninja and Component Manager. The [test manifest](esp_idf/main/idf_component.yml)
+uses the local SDK with `esp_modem` 2.1. The test targets PowerFeather V2.
+Merge the image using the offsets in the generated flash arguments.
 
 ```sh
-part_dir="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release"
-cp tests/sim7080g/board.json "$part_dir/"
-esp-emu --chip esp32s3 --net user --firmware "$FIRMWARE" \
-  --cosim-board "$part_dir/board.json" \
-  --cosim-log "$CARGO_TARGET_DIR/wing.jsonl" --timeout 30s
+export IDF_TARGET=esp32s3
+idf.py -C tests/sim7080g/esp_idf -B "$work/idf" \
+  -DSDKCONFIG="$work/idf/sdkconfig" reconfigure
+ninja -C "$work/idf" -j4
+(
+  cd "$work/idf"
+  esptool.py --chip esp32s3 merge_bin -o merged.bin @flash_args
+)
+python3 tests/sim7080g/run.py idf \
+  "$work/idf/merged.bin" "$part" "$work/idf_runs"
 ```
 
-The board file names TX and RX from the modem's perspective. The firmware
-should transmit on GPIO44 and receive on GPIO42. Use UART0 for test output.
-The model checks digital behavior. It cannot validate supply droop, strap
-levels, real boot timing, RF behavior or current consumption.
+### Arduino-ESP32
+
+Use Arduino CLI with Espressif's ESP32 platform 3.3.13 or 4.0.0 installed.
+The [emulator sketch](../../extras/sim7080g/WingTest) shares its assertions
+with ESP-IDF. The default board revision is V1.
+
+```sh
+arduino-cli compile --jobs 3 \
+  --fqbn esp32:esp32:esp32s3_powerfeather \
+  --library "$sdk" --build-path "$work/arduino" \
+  extras/sim7080g/WingTest
+python3 tests/sim7080g/run.py arduino \
+  "$work/arduino/WingTest.ino.merged.bin" "$part" "$work/arduino_runs"
+```
+
+### Zephyr
+
+Use a Zephyr 4.5.1 west workspace with `hal_espressif`, `hal_xtensa`,
+esptool and the Zephyr SDK ESP32-S3 Xtensa toolchain. The
+[test application](../zephyr/esp32s3) selects the Wing shield. Its
+ESP32-S3 base target supplies the simulated SoC and a transmit-only console.
+Use this target only for the emulator fixture.
+
+```sh
+(
+  cd "$ZEPHYR_BASE"
+  ZEPHYR_TOOLCHAIN_VARIANT=zephyr west build \
+    -b esp32s3_devkitc/esp32s3/procpu -d "$work/zephyr_s3" \
+    "$sdk/tests/zephyr/esp32s3" --build-opt=-j4
+)
+python3 tests/sim7080g/run.py zephyr \
+  "$work/zephyr_s3/zephyr/zephyr.bin" "$part" "$work/zephyr_runs"
+```
+
+Zephyr Simple Boot generates an image without an appended SHA-256 digest.
+The emulator prints `SHA-256 comparison failed` before Zephyr starts. The
+same message appeared with Zephyr's unmodified Hello World sample on this
+target. The image checksum reported by esptool was valid. The runner keeps
+the boot log and checks guest assertions and wire traffic. It does not
+test secure boot or validate a digest.
+
+## What the runner checks
+
+| Case | Expected behavior |
+|---|---|
+| `normal` | Cold start, identification during startup indications, SMS, GNSS, power requests and grants, PPP, DNS, binary UDP, sleep, wake and confirmed shutdown |
+| `bypass` | Power key and confirmed shutdown with no boost clock edge |
+| `no_sim` | Diagnostics succeed without a SIM. No context setup or dial |
+| `denied` | Registration denial stops the connection before a dial |
+| `no_carrier` | The peer rejects data admission. No retry or power cycle |
+| `hang_shutdown` | A plain OK gives no shutdown confirmation. Boost stays latched |
+| `retained_ppp` | Host reset after IP traffic. The modem retains the data session. A failed probe leaves the power controls alone |
+| `miswired` | UART data goes to the wrong host pin. No second key pulse |
+| `searching` | Registration polling reaches its deadline. Command access remains available |
+| `late_connect` | CONNECT arrives 4.5 seconds after a dial with a shorter deadline. The abandoned session rejects further commands |
+
+The trace uses host TX GPIO44 and RX GPIO42. [board.json](board.json) names
+the UART lines from the modem's perspective. The firmware reads the expected
+scenario on GPIO15, GPIO16, GPIO17 and GPIO21. Fault inputs in the part
+operate independently of those test jumpers. The runner checks PWRKEY width,
+latch data at each clock edge, dial count, the power-down indication, STATUS
+and the guard interval before releasing boost.
+
+The peer assigns the guest `192.0.2.2` and answers DNS for `echo.test` at
+`192.0.2.1`. Its UDP echo service accepts binary payloads on port 7.
+The ESP-IDF fixture also runs a TLS client and server in the guest. The
+peer reflects TCP traffic on port 443 across the PPP link. The client checks
+the name, trust and time against a short-lived test certificate generated in
+guest memory. Both sockets stay inside the emulator. The firmware never
+starts Wi-Fi. No host network listener or real carrier is required.
+
+ESP-IDF and Arduino also exercise a host restart with a retained command
+session, disabled header translators and a second data connection. Zephyr
+uses separate CMUX control, PPP and SDK channels. The model covers only the
+commands and link options needed by these scenarios. It cannot establish
+analog timing, current consumption, RF performance, actual network grants,
+real message delivery or physical wake from deep sleep.

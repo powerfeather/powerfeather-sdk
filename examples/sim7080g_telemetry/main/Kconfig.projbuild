@@ -1,0 +1,32 @@
+menu "SIM7080G telemetry example"
+
+config TELEMETRY_BATTERY_MAH
+    int "3.7 V Li-ion/LiPo battery capacity in mAh"
+    range 0 6000
+    default 0
+    help
+        A zero capacity keeps the example inactive. Use the capacity of
+        the attached cell, with a minimum of 50 mAh for a V1 board.
+
+config TELEMETRY_APN
+    string "Carrier APN"
+    default ""
+
+config TELEMETRY_URL
+    string "Your HTTPS receiver URL"
+    default ""
+    help
+        The example posts the battery charge as JSON. Use a server you
+        control. Keep credentials out of this URL and the build configuration.
+
+config TELEMETRY_BYPASS
+    bool "JP1 is set to bypass (pins 2-3)"
+
+config TELEMETRY_COLD_START
+    bool "Modem is known off and safe to start"
+    help
+        Enable only when your application can guarantee that the modem
+        is off and the restart interval has elapsed at every boot. An MCU
+        reset can leave the modem powered.
+
+endmenu

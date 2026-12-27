@@ -1,0 +1,6 @@
+description: "PowerFeather SIM7080G battery telemetry example"
+dependencies:
+  powerfeather/powerfeather-sdk:
+    version: "*"
+    override_path: "../../../"
+  espressif/esp_modem: "~2.1.0"

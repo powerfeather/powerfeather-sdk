@@ -23,7 +23,31 @@
         "arduino"
     ],
     "headers": "PowerFeather.h",
+    "export": {
+        "exclude": ["tests", "zephyr"]
+    },
     "examples": [
+        {
+            "name": "SIM7080GDiagnostics",
+            "base": "examples/SIM7080GDiagnostics",
+            "files": [
+                "SIM7080GDiagnostics.ino"
+            ]
+        },
+        {
+            "name": "SIM7080GMailbox",
+            "base": "examples/SIM7080GMailbox",
+            "files": [
+                "SIM7080GMailbox.ino"
+            ]
+        },
+        {
+            "name": "sim7080g_telemetry",
+            "base": "examples/sim7080g_telemetry",
+            "files": [
+                "main/sim7080g_telemetry.cpp"
+            ]
+        },
         {
             "name": "SupplyAndBatteryInfo",
             "base": "examples/SupplyAndBatteryInfo",

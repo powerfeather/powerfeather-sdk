@@ -3,9 +3,9 @@
 using namespace PowerFeather;
 using Wings::SIM7080G;
 
-// Select ColdStart only when you know the modem is off and safe to restart.
+// Set knownOff only if the modem is off and the restart interval has elapsed.
 // A host reset can leave the Wing running. Set supply to match JP1.
-constexpr auto startup = SIM7080G::Startup::Resume;
+constexpr bool knownOff = false;
 constexpr auto supply = SIM7080G::Supply::Boost;
 
 void setup()
@@ -20,8 +20,8 @@ void setup()
     return;
   }
 
-  SIM7080G modem;
-  Result result = modem.init(startup, supply);
+  SIM7080G modem{supply};
+  Result result = knownOff ? modem.startFromKnownOff() : modem.attach();
   if (result != Result::Ok)
   {
     printf("Cannot reach the modem (%d). Check power and UART state before keying.\n",
@@ -29,16 +29,21 @@ void setup()
     return;
   }
 
-  char id[96];
-  if (modem.getModel(id, sizeof(id)) == Result::Ok) printf("Model %s\n", id);
-  if (modem.getFirmware(id, sizeof(id)) == Result::Ok) printf("Firmware %s\n", id);
+  SIM7080G::Identity id;
+  if (modem.getIdentity(id) == Result::Ok)
+    printf("Model %s\nFirmware %s\n", id.model, id.firmware);
 
   SIM7080G::SimState sim;
-  if (modem.getSimState(sim) == Result::Ok && sim == SIM7080G::SimState::Ready)
+  result = modem.getSimState(sim);
+  if (result == Result::Ok && sim == SIM7080G::SimState::Absent)
   {
-    uint8_t rssi, ber;
-    if (modem.getSignalQuality(rssi, ber) == Result::Ok)
-      printf("CSQ %u,%u (99 means unknown)\n", rssi, ber);
+    printf("No SIM inserted.\n");
+  }
+  else if (result == Result::Ok && sim == SIM7080G::SimState::Ready)
+  {
+    SIM7080G::SignalQuality signal;
+    if (modem.getSignalQuality(signal) == Result::Ok)
+      printf("CSQ %u,%u (99 means unknown)\n", signal.rssi, signal.ber);
     SIM7080G::Registration state;
     if (modem.getRegistration(state) == Result::Ok)
       printf("EPS registration %d (1 home, 5 roaming)\n", static_cast<int>(state));
@@ -49,7 +54,7 @@ void setup()
   }
 
   // Hand the UART back to the host. The modem stays powered.
-  modem.deinit();
+  if (modem.detach() != Result::Ok) printf("Modem cleanup failed.\n");
 }
 
 void loop()

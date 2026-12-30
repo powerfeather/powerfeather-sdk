@@ -21,4 +21,5 @@ idf_component_register(SRCS "${CMAKE_CURRENT_LIST_DIR}/src/Mainboard/Mainboard.c
                             "${CMAKE_CURRENT_LIST_DIR}/src/Utils/Mutex.cpp"
                        INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/src" 
                        PRIV_REQUIRES ${powerfeather_sdk_private_requires}
-                       REQUIRES ${powerfeather_sdk_requires})
+                       REQUIRES ${powerfeather_sdk_requires} driver esp_driver_gpio esp_driver_i2c esp_timer esp_adc)
+

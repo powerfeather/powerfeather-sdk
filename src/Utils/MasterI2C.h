@@ -86,6 +86,7 @@ namespace PowerFeather
         bool _getDevice(uint8_t address, i2c_master_dev_handle_t &device);
 
         i2c_master_bus_handle_t _bus{nullptr};
+        bool _ownsBus{false};
         Device _devices[_maxDevices]{};
 #endif
     };

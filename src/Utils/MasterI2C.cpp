@@ -49,6 +49,14 @@ namespace PowerFeather
             return true;
         }
 
+        // Adopt an existing ESP-IDF I2C master bus on _port if already initialized
+        if (i2c_master_get_bus_handle(_port, &_bus) == ESP_OK && _bus != nullptr)
+        {
+            _ownsBus = false;
+            ESP_LOGD(TAG, "Adopted existing I2C master bus on port: %d.", static_cast<int>(_port));
+            return true;
+        }
+
         i2c_master_bus_config_t conf = {};
         conf.i2c_port = _port;
         conf.sda_io_num = static_cast<gpio_num_t>(_sdaPin);
@@ -58,7 +66,8 @@ namespace PowerFeather
         conf.flags.enable_internal_pullup = false;
 
         esp_err_t result = i2c_new_master_bus(&conf, &_bus);
-        ESP_LOGD(TAG, "Start with port: %d, sda: %d, scl: %d, freq: %d, result: %s.",
+        _ownsBus = (result == ESP_OK);
+        ESP_LOGD(TAG, "Start new bus with port: %d, sda: %d, scl: %d, freq: %d, result: %s.",
                  static_cast<int>(_port), _sdaPin, _sclPin, static_cast<int>(_freq), esp_err_to_name(result));
         return result == ESP_OK;
     }
@@ -166,9 +175,14 @@ namespace PowerFeather
             }
         }
 
-        esp_err_t result = i2c_del_master_bus(_bus);
-        ESP_LOGD(TAG, "End, result: %s.", esp_err_to_name(result));
+        esp_err_t result = ESP_OK;
+        if (_ownsBus)
+        {
+            result = i2c_del_master_bus(_bus);
+        }
+        ESP_LOGD(TAG, "End (ownsBus: %d), result: %s.", _ownsBus, esp_err_to_name(result));
         _bus = nullptr;
+        _ownsBus = false;
         return success && result == ESP_OK;
     }
 }
